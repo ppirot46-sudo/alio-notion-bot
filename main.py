@@ -5,7 +5,7 @@ import zipfile
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import requests
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
@@ -14,16 +14,16 @@ from google.genai import types
 from notion_client import Client
 
 # ==========================================
-# 1. 사용자 설정 영역 (세팅 완료)
+# 1. 사용자 설정 영역 (주소 및 조건 세팅 완료)
 # ==========================================
 ALIO_KEY = os.environ["ALIO_API_KEY"]
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 NOTION_TOKEN = os.environ["NOTION_TOKEN"]
 NOTION_DB_ID = os.environ["NOTION_DB_ID"]
 
-# 잡알리오 API 목록 탭의 실제 요청주소와 다를 경우에만 수정하세요
-ALIO_LIST_URL = "/new/v1/recruit/detail.do"
-ALIO_DETAIL_URL = "/new/v1/recruit/list.do"
+BASE_DOMAIN = "https://opendata.alio.go.kr"
+ALIO_LIST_URL = f"{BASE_DOMAIN}/new/v1/recruit/list.do"
+ALIO_DETAIL_URL = f"{BASE_DOMAIN}/new/v1/recruit/detail.do"
 
 # 1차 API 필터: 서울 근무 + 신입 / 신입+경력만 조회 (고용형태 무관)
 SEARCH_PARAMS = {
@@ -56,6 +56,17 @@ MY_CRITERIA = """
 # ==========================================
 gemini_client = genai.Client(api_key=GEMINI_KEY)
 notion = Client(auth=NOTION_TOKEN)
+KST = timezone(timedelta(hours=9))
+
+
+def normalize_url(url: str) -> str:
+    """상대경로(/new/...)로 내려오는 URL에 도메인을 자동으로 붙여줌"""
+    if not url:
+        return ""
+    url = str(url).strip()
+    if url.startswith("/"):
+        return f"{BASE_DOMAIN}{url}"
+    return url
 
 
 def format_date(raw_date: str):
@@ -84,8 +95,23 @@ def is_already_in_notion(notice_id: str) -> bool:
     return len(res.get("results", [])) > 0
 
 
+def extract_items(data) -> list:
+    """API 응답 JSON 구조에서 공고 리스트를 안전하게 추출"""
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict):
+        return []
+    result = data.get("result")
+    if isinstance(result, list):
+        return result
+    if isinstance(result, dict):
+        return result.get("list") or result.get("items") or [result]
+    return data.get("list") or data.get("data") or []
+
+
 def extract_text_from_file(file_url: str, filename: str) -> str:
     """PDF, HWPX, HWP 첨부파일 다운로드 및 본문 텍스트 추출"""
+    file_url = normalize_url(file_url)
     if not file_url:
         return ""
     try:
@@ -127,6 +153,7 @@ def extract_text_from_file(file_url: str, filename: str) -> str:
 
 def extract_text_from_url(url: str) -> str:
     """외부 공고 상세 링크 웹페이지 본문 텍스트 추출"""
+    url = normalize_url(url)
     if not url or not url.startswith("http"):
         return ""
     try:
@@ -220,25 +247,73 @@ def upload_to_notion(item: dict, detail: dict, ai_result: dict, final_url: str):
     )
 
 
+def upload_empty_notice_to_notion(checked_count: int):
+    """조건에 맞는 신규 공고가 0건일 때 노션에 상태 알림 행 생성"""
+    now_kst = datetime.now(KST)
+    today_iso = now_kst.strftime("%Y-%m-%d")
+    today_label = now_kst.strftime("%m/%d")
+
+    notion.pages.create(
+        parent={"database_id": NOTION_DB_ID},
+        properties={
+            "공고명": {"title": [{"text": {"content": f"📭 [{today_label}] 조건에 맞는 신규 공고 없음"}}]},
+            "적합판정": {"select": {"name": "알림"}},
+            "지원상태": {"select": {"name": "패스"}},
+            "기관명": {"rich_text": [{"text": {"content": "자동화 시스템 알림"}}]},
+            "등록일": {"date": {"start": today_iso}},
+        },
+        children=[
+            {
+                "object": "block",
+                "type": "callout",
+                "callout": {
+                    "rich_text": [{
+                        "type": "text",
+                        "text": {"content": f"{today_iso} 자동 점검 완료: 새로 확인된 공고 {checked_count}건 중 지원 조건에 맞는 공고가 없었습니다."}
+                    }],
+                    "icon": {"emoji": "🔔"}
+                }
+            }
+        ]
+    )
+
+
 # ==========================================
 # 3. 메인 실행 로직
 # ==========================================
 def main():
-    yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y%m%d")
-    params = {**SEARCH_PARAMS, "pbancBgngYmd": yesterday}
+    now_kst = datetime.now(KST)
+    # 최근 3일 이내 등록된 공고까지 조회 (중복은 노션 '공고 ID'로 자동 제외)
+    cutoff_date = (now_kst - timedelta(days=3)).strftime("%Y-%m-%d")
 
-    resp = requests.get(ALIO_LIST_URL, params=params, timeout=25)
-    data = resp.json()
-    items = data.get("result", [])
-    print(f"조회된 신규 공고 수: {len(items)}건")
+    resp = requests.get(ALIO_LIST_URL, params=SEARCH_PARAMS, timeout=25)
+    print(f"API 응답 상태코드: {resp.status_code}")
+    try:
+        data = resp.json()
+    except Exception:
+        print("JSON 파싱 실패 원문:", resp.text[:500])
+        raise
+
+    items = extract_items(data)
+    print(f"API에서 가져온 전체 목록 수: {len(items)}건")
+
+    checked_count = 0
+    uploaded_count = 0
 
     for item in items:
         notice_id = str(item.get("recrutPblntSn", ""))
         title = item.get("recrutPbancTtl", "")
         inst = item.get("instNm", "")
+        reg_date = format_date(item.get("pbancBgngYmd"))
+
+        # 최근 3일 이전 공고는 건너뜀
+        if reg_date and reg_date < cutoff_date:
+            continue
 
         if not notice_id or is_already_in_notion(notice_id):
             continue
+
+        checked_count += 1
 
         # 상세 조회 API 호출
         detail = {}
@@ -248,13 +323,13 @@ def main():
                 params={"serviceKey": ALIO_KEY, "type": "json", "recrutPblntSn": notice_id},
                 timeout=20
             ).json()
-            raw_detail = d_resp.get("result", {})
-            detail = raw_detail[0] if isinstance(raw_detail, list) and raw_detail else raw_detail
+            detail_items = extract_items(d_resp)
+            detail = detail_items[0] if detail_items else {}
         except Exception as e:
             print(f"상세 조회 실패 ({notice_id}): {e}")
 
         hire_type = item.get("hireTypeNmLst") or detail.get("hireTypeNmLst") or ""
-        src_url = detail.get("srcUrl") or item.get("srcUrl") or ""
+        src_url = normalize_url(detail.get("srcUrl") or item.get("srcUrl") or "")
         final_url = src_url if src_url.startswith("http") else f"https://job.alio.go.kr/recruitview.do?idx={notice_id}"
 
         # 1) API 기본 텍스트 수집
@@ -284,9 +359,16 @@ def main():
         judgment = ai_result.get("judgment", "보류")
         print(f"[{inst}] {title} -> 판정: {judgment}")
 
-        # '적합' 또는 '보류' 판정 공고만 노션에 업로드 (부적합 제외)
         if judgment in ("적합", "보류"):
             upload_to_notion(item, detail, ai_result, final_url)
+            uploaded_count += 1
+
+    # 신규 적합 공고가 1건도 없을 경우 노션에 알림 줄 추가
+    if uploaded_count == 0:
+        print("조건에 맞는 신규 공고가 없어 노션에 알림을 기록합니다.")
+        upload_empty_notice_to_notion(checked_count)
+    else:
+        print(f"총 {uploaded_count}건의 신규 공고를 노션에 업로드했습니다.")
 
 
 if __name__ == "__main__":
