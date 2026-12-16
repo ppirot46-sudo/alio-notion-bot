@@ -12,15 +12,14 @@ from bs4 import BeautifulSoup
 from pypdf import PdfReader
 from google import genai
 from google.genai import types
-from notion_client import Client
 
 # ==========================================
 # 1. 사용자 설정 영역
 # ==========================================
-ALIO_KEY = os.environ["ALIO_API_KEY"]
-GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-NOTION_TOKEN = os.environ["NOTION_TOKEN"]
-NOTION_DB_ID = os.environ["NOTION_DB_ID"]
+ALIO_KEY = os.environ["ALIO_API_KEY"].strip()
+GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
+NOTION_TOKEN = os.environ["NOTION_TOKEN"].strip()
+NOTION_DB_ID = os.environ["NOTION_DB_ID"].strip()
 
 BASE_DOMAIN = "https://opendata.alio.go.kr"
 ALIO_LIST_URL = f"{BASE_DOMAIN}/new/v1/recruit/list.do"
@@ -61,11 +60,44 @@ MY_CRITERIA = """
 """
 
 # ==========================================
-# 2. 초기화 및 데이터 변환 도우미
+# 2. 초기화 및 노션 / API 도우미
 # ==========================================
 gemini_client = genai.Client(api_key=GEMINI_KEY)
-notion = Client(auth=NOTION_TOKEN)
 KST = timezone(timedelta(hours=9))
+
+NOTION_HEADERS = {
+    "Authorization": f"Bearer {NOTION_TOKEN}",
+    "Notion-Version": "2022-06-28",
+    "Content-Type": "application/json",
+}
+
+
+def query_notion_db(payload: dict) -> dict:
+    """노션 데이터베이스 조회 (라이브러리 버전 무관 안정 호출)"""
+    resp = requests.post(
+        f"https://api.notion.com/v1/databases/{NOTION_DB_ID}/query",
+        headers=NOTION_HEADERS,
+        json=payload,
+        timeout=20,
+    )
+    if not resp.ok:
+        print("노션 DB 조회 오류 상세:", resp.text)
+        resp.raise_for_status()
+    return resp.json()
+
+
+def create_notion_page(payload: dict) -> dict:
+    """노션 데이터베이스에 새 행(페이지) 생성"""
+    resp = requests.post(
+        "https://api.notion.com/v1/pages",
+        headers=NOTION_HEADERS,
+        json=payload,
+        timeout=20,
+    )
+    if not resp.ok:
+        print("노션 페이지 생성 오류 상세:", resp.text)
+        resp.raise_for_status()
+    return resp.json()
 
 
 def call_alio_post(url: str, payload: dict) -> dict:
@@ -79,7 +111,7 @@ def call_alio_post(url: str, payload: dict) -> dict:
             data=payload,
             params={"serviceKey": payload.get("serviceKey")},
             headers=headers,
-            timeout=25
+            timeout=25,
         )
 
     data = resp.json()
@@ -90,7 +122,7 @@ def call_alio_post(url: str, payload: dict) -> dict:
             data=payload,
             params={"serviceKey": payload.get("serviceKey")},
             headers=headers,
-            timeout=25
+            timeout=25,
         )
         if resp2.status_code == 200:
             try:
@@ -126,20 +158,18 @@ def to_multi_select(raw_str: str) -> list:
 
 def is_database_empty() -> bool:
     """노션 DB에 실제 공고('공고 ID'가 있는 행)가 1건도 없는지 확인"""
-    res = notion.databases.query(
-        database_id=NOTION_DB_ID,
-        filter={"property": "공고 ID", "rich_text": {"is_not_empty": True}},
-        page_size=1
-    )
+    res = query_notion_db({
+        "filter": {"property": "공고 ID", "rich_text": {"is_not_empty": True}},
+        "page_size": 1,
+    })
     return len(res.get("results", [])) == 0
 
 
 def is_already_in_notion(notice_id: str) -> bool:
     """노션 DB의 '공고 ID' 열을 조회해 중복 등록 방지"""
-    res = notion.databases.query(
-        database_id=NOTION_DB_ID,
-        filter={"property": "공고 ID", "rich_text": {"equals": str(notice_id)}}
-    )
+    res = query_notion_db({
+        "filter": {"property": "공고 ID", "rich_text": {"equals": str(notice_id)}}
+    })
     return len(res.get("results", [])) > 0
 
 
@@ -186,7 +216,7 @@ def extract_text_from_file(file_url: str, filename: str) -> str:
                     f.write(file_bytes)
                 subprocess.run(
                     ["libreoffice", "--headless", "--convert-to", "pdf", hwp_path, "--outdir", tmpdir],
-                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 pdf_path = os.path.join(tmpdir, "input.pdf")
                 if os.path.exists(pdf_path):
@@ -239,7 +269,7 @@ def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -
             response = gemini_client.models.generate_content(
                 model="gemini-2.5-flash",
                 contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json")
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
             )
             time.sleep(4)  # 무료 티어 분당 요청 한도(RPM) 초과 방지
             return json.loads(response.text)
@@ -257,7 +287,6 @@ def upload_to_notion(item: dict, detail: dict, ai_result: dict, final_url: str):
     judgment = ai_result.get("judgment") or "부분적합"
     raw_title = item.get("recrutPbancTtl") or "제목 없음"
 
-    # '부분적합' 공고는 제목 앞에도 [부분적합]을 붙여 한눈에 구분
     display_title = f"[부분적합] {raw_title}" if judgment == "부분적합" else raw_title
     icon_emoji = "✅" if judgment == "적합" else "🔶"
 
@@ -285,27 +314,27 @@ def upload_to_notion(item: dict, detail: dict, ai_result: dict, final_url: str):
     if end_date:
         properties["접수마감일"] = {"date": {"start": end_date}}
 
-    notion.pages.create(
-        parent={"database_id": NOTION_DB_ID},
-        properties=properties,
-        children=[
+    create_notion_page({
+        "parent": {"database_id": NOTION_DB_ID},
+        "properties": properties,
+        "children": [
             {
                 "object": "block",
                 "type": "callout",
                 "callout": {
                     "rich_text": [{"type": "text", "text": {"content": f"[{judgment}] {ai_result.get('reason', '')}"}}],
-                    "icon": {"emoji": icon_emoji}
-                }
+                    "icon": {"emoji": icon_emoji},
+                },
             },
             {
                 "object": "block",
                 "type": "paragraph",
                 "paragraph": {
                     "rich_text": [{"type": "text", "text": {"content": ai_result.get("summary", "")[:2000]}}]
-                }
-            }
-        ]
-    )
+                },
+            },
+        ],
+    })
 
 
 def upload_empty_notice_to_notion(checked_count: int):
@@ -313,29 +342,29 @@ def upload_empty_notice_to_notion(checked_count: int):
     today_iso = now_kst.strftime("%Y-%m-%d")
     today_label = now_kst.strftime("%m/%d")
 
-    notion.pages.create(
-        parent={"database_id": NOTION_DB_ID},
-        properties={
+    create_notion_page({
+        "parent": {"database_id": NOTION_DB_ID},
+        "properties": {
             "공고명": {"title": [{"text": {"content": f"📭 [{today_label}] 조건에 맞는 신규 공고 없음"}}]},
             "적합판정": {"select": {"name": "알림"}},
             "지원상태": {"select": {"name": "패스"}},
             "기관명": {"rich_text": [{"text": {"content": "자동화 시스템 알림"}}]},
             "등록일": {"date": {"start": today_iso}},
         },
-        children=[
+        "children": [
             {
                 "object": "block",
                 "type": "callout",
                 "callout": {
                     "rich_text": [{
                         "type": "text",
-                        "text": {"content": f"{today_iso} 자동 점검 완료: 새로 확인된 공고 {checked_count}건 중 조건에 맞는 공고가 없었습니다."}
+                        "text": {"content": f"{today_iso} 자동 점검 완료: 새로 확인된 공고 {checked_count}건 중 조건에 맞는 공고가 없었습니다."},
                     }],
-                    "icon": {"emoji": "🔔"}
-                }
+                    "icon": {"emoji": "🔔"},
+                },
             }
-        ]
-    )
+        ],
+    })
 
 
 # ==========================================
@@ -399,7 +428,7 @@ def main():
         try:
             d_resp = call_alio_post(
                 ALIO_DETAIL_URL,
-                {"serviceKey": ALIO_KEY, "type": "json", "recrutPblntSn": notice_id}
+                {"serviceKey": ALIO_KEY, "type": "json", "recrutPblntSn": notice_id},
             )
             detail_items = extract_items(d_resp)
             detail = detail_items[0] if detail_items else (d_resp if isinstance(d_resp, dict) else {})
@@ -417,7 +446,7 @@ def main():
             f"우대내용: {detail.get('prefCn') or item.get('prefCn') or ''}",
             f"우대조건: {detail.get('prefCondCn') or item.get('prefCondCn') or ''}",
             f"전형절차: {detail.get('scrnprcdrMthdExpln') or item.get('scrnprcdrMthdExpln') or ''}",
-            extract_text_from_url(src_url)
+            extract_text_from_url(src_url),
         ]
 
         for f in (detail.get("files") or []):
