@@ -29,8 +29,12 @@ ALIO_LIST_URL = f"{BASE_DOMAIN}/new/v1/recruit/list.do"
 ALIO_DETAIL_URL = f"{BASE_DOMAIN}/new/v1/recruit/detail.do"
 JOB_ALIO_WEB = "https://job.alio.go.kr"
 
-# Google AI Studio 최신 무료 티어 모델
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+# 서버 혼잡(503) 시 순차 우회할 무료 Gemini 모델 목록
+GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-2.5-flash-lite",
+]
 
 # 2차 AI(Gemini) 정밀 판별 조건 (행정·사무·경영·조사·통계·데이터 직렬 포함)
 MY_CRITERIA = """
@@ -155,9 +159,9 @@ def call_alio_post(url: str, base_payload: dict) -> tuple[list, str]:
             "serviceKey": key_val,
         }
         attempts = [
-            ("params", lambda: requests.post(url, params=payload, headers=headers_base, timeout=15)),
-            ("form", lambda: requests.post(url, data=payload, headers=headers_base, timeout=15)),
-            ("json", lambda: requests.post(url, json=payload, headers=headers_base, timeout=15)),
+            ("params", lambda: requests.post(url, params=payload, headers=headers_base, timeout=10)),
+            ("form", lambda: requests.post(url, data=payload, headers=headers_base, timeout=10)),
+            ("json", lambda: requests.post(url, json=payload, headers=headers_base, timeout=10)),
         ]
         for mode, req_fn in attempts:
             try:
@@ -185,7 +189,7 @@ def call_alio_post(url: str, base_payload: dict) -> tuple[list, str]:
     return [], last_log
 
 
-def scrape_job_alio_web(max_pages: int = 8) -> list:
+def scrape_job_alio_web(max_pages: int = 12) -> list:
     """잡알리오 공식 웹(job.alio.go.kr)에서 진행중 서울+신입 공고 직접 수집"""
     print("잡알리오 공식 웹(job.alio.go.kr) 직접 수집 모드로 전환합니다.")
     session = requests.Session()
@@ -236,9 +240,9 @@ def scrape_job_alio_web(max_pages: int = 8) -> list:
                 period = meta.get("접수기간") or meta.get("공고기간") or ""
                 dates = re.findall(r"20\d{2}[.-]\d{2}[.-]\d{2}", period)
 
-                # 공고문/직무기술서 첨부파일만 선별 (응시원서·반환청구서·zip 제외)
+                # 공고문/직무기술서 핵심 첨부파일만 선별 (지원서·목록표·서식·zip 제외)
                 files = []
-                skip_words = ("응시원서", "입사지원서", "제출서류", "반환청구서", "개인정보", "동의서", "서약서")
+                skip_words = ("응시원서", "입사지원서", "제출서류", "반환청구서", "개인정보", "동의서", "서약서", "목록표", "양식", "서식")
                 for a in soup.find_all("a", href=True):
                     href = a["href"]
                     fname = a.get_text(strip=True)
@@ -372,6 +376,7 @@ def extract_text_from_url(url: str) -> str:
 
 
 def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -> dict:
+    """503/429 서버 혼잡 시 대기 후 다른 무료 Gemini 모델로 자동 우회"""
     prompt = f"""
 너는 공공기관 채용공고 분석 전문가야. 아래 채용공고 내용과 지원자 조건을 대조해 JSON 형식으로만 답해.
 
@@ -393,21 +398,36 @@ def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -
   "summary": "1. 고용형태 및 채용직렬(세부 분야)\\n2. 모집인원 및 근무지\\n3. 지원자격 및 우대사항\\n4. 전형절차 및 주요일정 순서로 깔끔하게 정리한 요약문"
 }}
 """
-    for attempt in range(3):
+    total_attempts = 6
+    for attempt in range(total_attempts):
+        model_name = GEMINI_MODELS[attempt % len(GEMINI_MODELS)]
         try:
             response = gemini_client.models.generate_content(
-                model=GEMINI_MODEL,
+                model=model_name,
                 contents=prompt,
                 config=types.GenerateContentConfig(response_mime_type="application/json"),
             )
-            time.sleep(2.5)
+            time.sleep(3.5)  # 무료 티어 분당 호출 제한 보호
             return json.loads(response.text)
         except Exception as e:
-            if "429" in str(e) and attempt < 2:
-                print("AI 무료 호출 속도 제한 대기 중 (20초)...")
-                time.sleep(20)
+            err_msg = str(e)
+            if "404" in err_msg:
+                print(f"모델 미지원({model_name}), 다음 모델로 전환합니다.")
+                continue
+            if any(code in err_msg for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "overloaded")):
+                wait_sec = min(10 * (attempt + 1), 35)
+                print(f"AI 서버 일시 혼잡({model_name}) -> {wait_sec}초 대기 후 다른 모델로 재시도 ({attempt + 1}/{total_attempts})...")
+                time.sleep(wait_sec)
             else:
-                raise
+                print(f"AI 분석 예외 발생({model_name}): {err_msg[:200]}")
+                time.sleep(5)
+
+    # 모든 재시도 후에도 서버 혼잡 시 전체 중단 대신 보류 처리
+    return {
+        "judgment": "부분적합",
+        "reason": "[AI 서버 혼잡 보류] 제미나이 무료 서버 일시 과부하(503)로 자동 판별을 건너뛰어 직접 확인이 필요합니다.",
+        "summary": "AI 서버 일시 응답 지연으로 본문 요약을 생성하지 못했습니다. 상단 공고 URL을 눌러 원문을 확인해 주세요.",
+    }
 
 
 def upload_to_notion(item: dict, detail: dict, ai_result: dict, final_url: str):
@@ -515,7 +535,7 @@ def main():
     initial_run = is_database_empty()
     if initial_run:
         print("초기 실행 감지: 마감되지 않은 전체 진행 중 공고를 수집합니다.")
-        max_pages = 10
+        max_pages = 12
     else:
         print("일일 실행 모드: 최근 3일 이내 등록된 신규 공고를 확인합니다.")
         max_pages = 3
@@ -543,12 +563,12 @@ def main():
 
     # 2차: 오픈 API가 0건일 경우 잡알리오 공식 웹에서 직접 수집
     if not all_items:
-        all_items = scrape_job_alio_web(max_pages=8 if initial_run else 2)
+        all_items = scrape_job_alio_web(max_pages=12 if initial_run else 2)
 
     checked_count = 0
     uploaded_count = 0
 
-    for item in all_items:
+    for idx, item in enumerate(all_items, start=1):
         notice_id = str(item.get("recrutPblntSn") or "")
         title = item.get("recrutPbancTtl") or ""
         inst = item.get("instNm") or ""
@@ -623,7 +643,7 @@ def main():
         combined_text = "\n\n".join(t for t in texts if t and t.strip())
         ai_result = analyze_with_gemini(title, inst, hire_type, combined_text)
         judgment = ai_result.get("judgment") or "부분적합"
-        print(f"[{inst}] {title} -> 판정: {judgment}")
+        print(f"[{idx}/{len(all_items)}] [{inst}] {title} -> 판정: {judgment}")
 
         if judgment in ("적합", "부분적합"):
             upload_to_notion(item, detail, ai_result, final_url)
