@@ -1,0 +1,35 @@
+name: Daily ALIO Job Scraper
+
+on:
+  schedule:
+    # UTC 00:30 = 한국시간(KST) 매일 오전 9시 30분 실행 (10시 전 정리 완료)
+    - cron: '30 0 * * *'
+  workflow_dispatch:
+
+jobs:
+  run-scraper:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 코드 가져오기
+        uses: actions/checkout@v4
+
+      - name: Python 3.12 설치
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 한글(HWP) 변환용 LibreOffice 설치
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libreoffice-writer fonts-nanum
+
+      - name: 파이썬 패키지 설치
+        run: pip install -r requirements.txt
+
+      - name: 잡알리오 공고 수집 및 노션 업로드 실행
+        env:
+          ALIO_API_KEY: ${{ secrets.ALIO_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_DB_ID: ${{ secrets.NOTION_DB_ID }}
+        run: python main.py
