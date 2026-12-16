@@ -14,7 +14,7 @@ from google.genai import types
 from notion_client import Client
 
 # ==========================================
-# 1. 사용자 설정 영역 (주소 및 조건 세팅 완료)
+# 1. 사용자 설정 영역 (POST 방식 적용 완료)
 # ==========================================
 ALIO_KEY = os.environ["ALIO_API_KEY"]
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
@@ -57,6 +57,49 @@ MY_CRITERIA = """
 gemini_client = genai.Client(api_key=GEMINI_KEY)
 notion = Client(auth=NOTION_TOKEN)
 KST = timezone(timedelta(hours=9))
+
+
+def call_alio_post(url: str, payload: dict) -> dict:
+    """잡알리오 POST API 호출 (JSON 본문 및 Form 전송 자동 대응)"""
+    headers = {"Accept": "application/json"}
+
+    # 1순위: JSON Body 방식으로 POST 요청
+    resp = requests.post(url, json=payload, headers=headers, timeout=25)
+
+    # 서버가 Form 방식(415 등)을 요구하거나 JSON 파싱이 안 될 경우 Form + Query 방식으로 재시도
+    if resp.status_code == 415 or resp.status_code >= 400:
+        resp = requests.post(
+            url,
+            data=payload,
+            params={"serviceKey": payload.get("serviceKey")},
+            headers=headers,
+            timeout=25
+        )
+
+    print(f"API 호출({url.split('/')[-1]}) 상태코드: {resp.status_code}")
+    try:
+        data = resp.json()
+    except Exception:
+        print("JSON 파싱 실패 응답 원문:", resp.text[:500])
+        raise
+
+    # JSON으로 보냈을 때 필수 파라미터 누락 메시지가 오면 Form 방식으로 한 번 더 시도
+    msg = str(data.get("resultMsg") or data.get("message") or "")
+    if any(k in msg for k in ("필수", "파라미터", "키", "KEY", "Missing")):
+        resp2 = requests.post(
+            url,
+            data=payload,
+            params={"serviceKey": payload.get("serviceKey")},
+            headers=headers,
+            timeout=25
+        )
+        if resp2.status_code == 200:
+            try:
+                data = resp2.json()
+            except Exception:
+                pass
+
+    return data
 
 
 def normalize_url(url: str) -> str:
@@ -199,15 +242,15 @@ def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -
 
 def upload_to_notion(item: dict, detail: dict, ai_result: dict, final_url: str):
     """노션 13개 속성에 맞춰 새 행(페이지) 생성"""
-    notice_id = str(item.get("recrutPblntSn", ""))
+    notice_id = str(item.get("recrutPblntSn") or "")
     recrut_se = (item.get("recrutSeNm") or detail.get("recrutSeNm") or "신입").split(",")[0].strip()
     nope = item.get("recrutNope") if item.get("recrutNope") is not None else detail.get("recrutNope", 0)
 
     properties = {
-        "공고명": {"title": [{"text": {"content": item.get("recrutPbancTtl", "제목 없음")}}]},
-        "적합판정": {"select": {"name": ai_result.get("judgment", "보류")}},
+        "공고명": {"title": [{"text": {"content": item.get("recrutPbancTtl") or "제목 없음"}}]},
+        "적합판정": {"select": {"name": ai_result.get("judgment") or "보류"}},
         "지원상태": {"select": {"name": "검토전"}},
-        "기관명": {"rich_text": [{"text": {"content": item.get("instNm", "")}}]},
+        "기관명": {"rich_text": [{"text": {"content": item.get("instNm") or ""}}]},
         "채용구분": {"select": {"name": recrut_se}},
         "고용형태": {"multi_select": to_multi_select(item.get("hireTypeNmLst") or detail.get("hireTypeNmLst"))},
         "근무지": {"multi_select": to_multi_select(item.get("workRgnNmLst") or detail.get("workRgnNmLst"))},
@@ -283,27 +326,21 @@ def upload_empty_notice_to_notion(checked_count: int):
 # ==========================================
 def main():
     now_kst = datetime.now(KST)
-    # 최근 3일 이내 등록된 공고까지 조회 (중복은 노션 '공고 ID'로 자동 제외)
     cutoff_date = (now_kst - timedelta(days=3)).strftime("%Y-%m-%d")
 
-    resp = requests.get(ALIO_LIST_URL, params=SEARCH_PARAMS, timeout=25)
-    print(f"API 응답 상태코드: {resp.status_code}")
-    try:
-        data = resp.json()
-    except Exception:
-        print("JSON 파싱 실패 원문:", resp.text[:500])
-        raise
-
+    data = call_alio_post(ALIO_LIST_URL, SEARCH_PARAMS)
     items = extract_items(data)
     print(f"API에서 가져온 전체 목록 수: {len(items)}건")
+    if not items:
+        print("목록이 비어 있습니다. 응답 데이터 참고:", json.dumps(data, ensure_ascii=False)[:400])
 
     checked_count = 0
     uploaded_count = 0
 
     for item in items:
-        notice_id = str(item.get("recrutPblntSn", ""))
-        title = item.get("recrutPbancTtl", "")
-        inst = item.get("instNm", "")
+        notice_id = str(item.get("recrutPblntSn") or "")
+        title = item.get("recrutPbancTtl") or ""
+        inst = item.get("instNm") or ""
         reg_date = format_date(item.get("pbancBgngYmd"))
 
         # 최근 3일 이전 공고는 건너뜀
@@ -315,16 +352,15 @@ def main():
 
         checked_count += 1
 
-        # 상세 조회 API 호출
+        # 상세 조회 API 호출 (POST)
         detail = {}
         try:
-            d_resp = requests.get(
+            d_resp = call_alio_post(
                 ALIO_DETAIL_URL,
-                params={"serviceKey": ALIO_KEY, "type": "json", "recrutPblntSn": notice_id},
-                timeout=20
-            ).json()
+                {"serviceKey": ALIO_KEY, "type": "json", "recrutPblntSn": notice_id}
+            )
             detail_items = extract_items(d_resp)
-            detail = detail_items[0] if detail_items else {}
+            detail = detail_items[0] if detail_items else (d_resp if isinstance(d_resp, dict) else {})
         except Exception as e:
             print(f"상세 조회 실패 ({notice_id}): {e}")
 
@@ -334,17 +370,17 @@ def main():
 
         # 1) API 기본 텍스트 수집
         texts = [
-            f"채용직무(NCS): {detail.get('ncsCdNmLst') or item.get('ncsCdNmLst', '')}",
-            f"학력조건: {detail.get('acbgCondNmLst') or item.get('acbgCondNmLst', '')}",
-            f"지원자격: {detail.get('aplyQlfcCn') or item.get('aplyQlfcCn', '')}",
-            f"우대내용: {detail.get('prefCn') or item.get('prefCn', '')}",
-            f"우대조건: {detail.get('prefCondCn') or item.get('prefCondCn', '')}",
-            f"전형절차: {detail.get('scrnprcdrMthdExpln') or item.get('scrnprcdrMthdExpln', '')}",
+            f"채용직무(NCS): {detail.get('ncsCdNmLst') or item.get('ncsCdNmLst') or ''}",
+            f"학력조건: {detail.get('acbgCondNmLst') or item.get('acbgCondNmLst') or ''}",
+            f"지원자격: {detail.get('aplyQlfcCn') or item.get('aplyQlfcCn') or ''}",
+            f"우대내용: {detail.get('prefCn') or item.get('prefCn') or ''}",
+            f"우대조건: {detail.get('prefCondCn') or item.get('prefCondCn') or ''}",
+            f"전형절차: {detail.get('scrnprcdrMthdExpln') or item.get('scrnprcdrMthdExpln') or ''}",
             extract_text_from_url(src_url)
         ]
 
         # 2) 첨부파일(공고문 A, 직무기술서 C 등) 텍스트 추출
-        for f in detail.get("files", []):
+        for f in (detail.get("files") or []):
             if isinstance(f, dict):
                 f_url = f.get("atchFileUrl") or f.get("fileUrl") or f.get("url") or ""
                 f_name = f.get("atchFileNm") or f.get("fileNm") or f.get("name") or ""
@@ -356,7 +392,7 @@ def main():
 
         combined_text = "\n\n".join(t for t in texts if t and t.strip())
         ai_result = analyze_with_gemini(title, inst, hire_type, combined_text)
-        judgment = ai_result.get("judgment", "보류")
+        judgment = ai_result.get("judgment") or "보류"
         print(f"[{inst}] {title} -> 판정: {judgment}")
 
         if judgment in ("적합", "보류"):
