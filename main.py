@@ -6,6 +6,7 @@ import zipfile
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+from urllib.parse import unquote
 from datetime import datetime, timedelta, timezone
 import requests
 from bs4 import BeautifulSoup
@@ -16,7 +17,7 @@ from google.genai import types
 # ==========================================
 # 1. 사용자 설정 영역
 # ==========================================
-ALIO_KEY = os.environ["ALIO_API_KEY"].strip()
+ALIO_KEY = unquote(os.environ["ALIO_API_KEY"].strip())
 GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
 NOTION_TOKEN = os.environ["NOTION_TOKEN"].strip()
 NOTION_DB_ID = os.environ["NOTION_DB_ID"].strip()
@@ -25,38 +26,32 @@ BASE_DOMAIN = "https://opendata.alio.go.kr"
 ALIO_LIST_URL = f"{BASE_DOMAIN}/new/v1/recruit/list.do"
 ALIO_DETAIL_URL = f"{BASE_DOMAIN}/new/v1/recruit/detail.do"
 
-# 1차 API 필터: 서울 근무 + 신입 / 신입+경력 (고용형태 무관)
-BASE_SEARCH_PARAMS = {
-    "serviceKey": ALIO_KEY,
-    "type": "json",
-    "numOfRows": 100,
-    "workRgnLst": "R3010",         # 서울 근무
-    "recrutSe": "R2010,R2030",     # 신입, 신입+경력
-}
-
-# 2차 AI(Gemini) 정밀 판별 조건 (적합 / 부분적합 / 부적합 3단계 분류)
+# 2차 AI(Gemini) 정밀 판별 조건 (행정·사무·경영·조사·통계·데이터 직렬 포함)
 MY_CRITERIA = """
 공고의 상세 내용과 첨부파일을 읽고 아래 기준에 따라 '적합', '부분적합', '부적합' 중 하나로 판정하라.
 
 [공통 절대 제외 조건 - 아래에 해당하면 무조건 '부적합']
 1. 근무지에 '서울'이 없는 공고
 2. 신입 지원이 불가능하고 경력직만 뽑는 공고
-3. 행정직(일반행정, 사무행정, 경영지원, 기획/관리 등) 없이 보건직, 간호직, 의료직, 연구직, 기술직, 전산직, 시설/기능직 등 특수직만 채용하는 공고
+3. 아래 허용 직렬이 단 하나도 없고, 순수 이공계/의료/현장 특수직만 채용하는 공고
+   - 제외 특수직: 보건직, 간호직, 의료직, 약무직, 토목·건축·전기·기계·화공·환경 등 엔지니어링 기술직, 전문 소프트웨어 개발/보안 전산직, 석·박사 학위 필수 전문연구직, 시설관리·미화·경비·운전·조리 등 기능직
 4. 전체 모집 인원이 장애인, 보훈/국가유공자, 저소득층, 자립준비청년 등 '사회형평성(제한경쟁) 채용'으로만 구성된 공고
 5. 전체 모집 인원이 '고졸(고교졸업자)' 제한 채용으로만 구성된 공고
 
 [1순위: '적합' 판정 기준]
-- 위의 제외 조건에 해당하지 않으면서, 일반 대졸(또는 학력무관) 신입이 지원 가능한 일반모집 행정직 채용 공고.
-- 여러 직렬(기술직, 보건직, 고졸전형 등)이 섞여 있는 통합 공고라도, 내가 지원 가능한 '일반모집 행정직' 분야가 포함되어 있으면 '적합'으로 판정.
+- 위의 제외 조건에 해당하지 않으면서, 일반 대졸(또는 학력무관) 신입이 지원 가능한 아래 직렬이 하나라도 포함된 일반모집 공고:
+  ① 행정·사무 계열: 일반행정, 사무직, 사무행정, 경영지원, 경영직, 기획/관리, 인사·총무·재무·회계, 사업관리·사업운영, 교육·홍보 등 문과/상경계 공통 직렬
+  ② 통계·조사·데이터 계열: 조사직, 통계직, 데이터분석·데이터기획 (단, 전산개발자 자격증이나 공학 전공이 필수인 개발 직군은 제외)
+- 기술직·보건직·고졸전형 등이 함께 올라온 통합 공고라도, 위 ① 또는 ②에 해당하는 일반모집 분야가 포함되어 있으면 '적합'으로 판정.
 
 [2순위: '부분적합' 판정 기준]
-- 위 [공통 절대 제외 조건] 5가지는 모두 피했으나(즉, 서울 근무 + 신입 지원 가능 + 일반모집 + 행정직 포함은 충족),
-  세부 자격요건이나 전형 형태가 다소 특수한 경우 (예: 특정 전공/학위/자격증이 필수 요건으로 걸려 있거나, 단기 계약직/위촉직/체험형 인턴 등 고용 조건이 일반적인 정규 신입 공채와 다른 경우, 또는 공고 본문 일부 확인이 필요해 참고용으로 남겨둘 가치가 있는 경우).
+- 서울 근무 + 신입 지원 가능 + 일반모집 + 위 ①·② 직렬 포함 조건은 충족했으나,
+  세부 조건이 다소 특수한 경우 (예: 상경계/통계학 등 특정 전공 학점·학위가 필수 요건으로 걸려 있거나, 단기 계약직/위촉직/체험형 인턴 등 고용 형태가 정규직과 다른 경우, 또는 공고 본문 일부 확인이 필요한 경우).
 
 [표기 및 우대사항 규칙]
 - 청년인턴(체험형/채용형) 공고인 경우 reason 맨 앞에 반드시 '[청년인턴] '을 붙일 것.
 - '부분적합'인 경우 어떤 세부 조건 때문에 1순위가 아닌지 reason에 명확히 적을 것.
-- 행정직 우대사항에 '사회조사분석사 2급' 또는 'ADsP' 자격증이 있으면 summary에 강조할 것.
+- 우대사항에 '사회조사분석사 2급' 또는 'ADsP' 자격증이나 통계·데이터 분석 역량 우대 내용이 있으면 summary에 강조할 것.
 """
 
 # ==========================================
@@ -73,7 +68,6 @@ NOTION_HEADERS = {
 
 
 def query_notion_db(payload: dict) -> dict:
-    """노션 데이터베이스 조회 (라이브러리 버전 무관 안정 호출)"""
     resp = requests.post(
         f"https://api.notion.com/v1/databases/{NOTION_DB_ID}/query",
         headers=NOTION_HEADERS,
@@ -87,7 +81,6 @@ def query_notion_db(payload: dict) -> dict:
 
 
 def create_notion_page(payload: dict) -> dict:
-    """노션 데이터베이스에 새 행(페이지) 생성"""
     resp = requests.post(
         "https://api.notion.com/v1/pages",
         headers=NOTION_HEADERS,
@@ -100,36 +93,53 @@ def create_notion_page(payload: dict) -> dict:
     return resp.json()
 
 
-def call_alio_post(url: str, payload: dict) -> dict:
-    """잡알리오 POST API 호출"""
-    headers = {"Accept": "application/json"}
-    resp = requests.post(url, json=payload, headers=headers, timeout=25)
+def find_item_list(obj) -> list:
+    """응답 JSON 내부 어디에 있든 공고 데이터 리스트를 자동으로 찾아 추출"""
+    if isinstance(obj, list):
+        if obj and isinstance(obj[0], dict):
+            return obj
+        return []
+    if isinstance(obj, dict):
+        if any(k in obj for k in ("recrutPblntSn", "recrutPbancTtl", "instNm", "files", "aplyQlfcCn")):
+            return [obj]
+        for key in ("result", "list", "data", "items", "item", "body", "response"):
+            if key in obj:
+                found = find_item_list(obj[key])
+                if found:
+                    return found
+        for val in obj.values():
+            found = find_item_list(val)
+            if found:
+                return found
+    return []
 
-    if resp.status_code == 415 or resp.status_code >= 400:
-        resp = requests.post(
-            url,
-            data=payload,
-            params={"serviceKey": payload.get("serviceKey")},
-            headers=headers,
-            timeout=25,
-        )
 
-    data = resp.json()
-    msg = str(data.get("resultMsg") or data.get("message") or "")
-    if any(k in msg for k in ("필수", "파라미터", "키", "KEY", "Missing")):
-        resp2 = requests.post(
-            url,
-            data=payload,
-            params={"serviceKey": payload.get("serviceKey")},
-            headers=headers,
-            timeout=25,
-        )
-        if resp2.status_code == 200:
-            try:
-                data = resp2.json()
-            except Exception:
-                pass
-    return data
+def call_alio_post(url: str, payload: dict) -> list:
+    """잡알리오 POST API 호출 (Query / Form / JSON 3가지 방식 자동 시도)"""
+    headers = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
+    attempts = [
+        ("params", lambda: requests.post(url, params=payload, headers=headers, timeout=25)),
+        ("form", lambda: requests.post(url, data=payload, headers=headers, timeout=25)),
+        ("json", lambda: requests.post(url, json=payload, headers=headers, timeout=25)),
+    ]
+
+    last_preview = ""
+    for mode, req_fn in attempts:
+        try:
+            resp = req_fn()
+            if resp.status_code != 200:
+                last_preview = f"[{mode}] HTTP {resp.status_code}: {resp.text[:200]}"
+                continue
+            data = resp.json()
+            items = find_item_list(data)
+            if items:
+                return items
+            last_preview = f"[{mode}] 200 OK 응답 내용: {json.dumps(data, ensure_ascii=False)[:250]}"
+        except Exception as e:
+            last_preview = f"[{mode}] 예외: {e}"
+
+    print(f"API 목록 비어있음 ({url.split('/')[-1]}): {last_preview}")
+    return []
 
 
 def normalize_url(url: str) -> str:
@@ -166,24 +176,10 @@ def is_database_empty() -> bool:
 
 
 def is_already_in_notion(notice_id: str) -> bool:
-    """노션 DB의 '공고 ID' 열을 조회해 중복 등록 방지"""
     res = query_notion_db({
         "filter": {"property": "공고 ID", "rich_text": {"equals": str(notice_id)}}
     })
     return len(res.get("results", [])) > 0
-
-
-def extract_items(data) -> list:
-    if isinstance(data, list):
-        return data
-    if not isinstance(data, dict):
-        return []
-    result = data.get("result")
-    if isinstance(result, list):
-        return result
-    if isinstance(result, dict):
-        return result.get("list") or result.get("items") or [result]
-    return data.get("list") or data.get("data") or []
 
 
 def extract_text_from_file(file_url: str, filename: str) -> str:
@@ -242,7 +238,6 @@ def extract_text_from_url(url: str) -> str:
 
 
 def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -> dict:
-    """Gemini 2.5 Flash 무료 모델로 적합/부분적합/부적합 판정 (무료 한도 보호 대기 포함)"""
     prompt = f"""
 너는 공공기관 채용공고 분석 전문가야. 아래 채용공고 내용과 지원자 조건을 대조해 JSON 형식으로만 답해.
 
@@ -261,7 +256,7 @@ def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -
 {{
   "judgment": "적합" 또는 "부분적합" 또는 "부적합",
   "reason": "판정 사유 요약 (1~2문장, 청년인턴일 경우 맨 앞에 '[청년인턴] ' 표기)",
-  "summary": "1. 고용형태 및 채용직렬(행정직 세부 분야)\n2. 모집인원 및 근무지\n3. 지원자격 및 우대사항\n4. 전형절차 및 주요일정 순서로 깔끔하게 정리한 요약문"
+  "summary": "1. 고용형태 및 채용직렬(세부 분야)\\n2. 모집인원 및 근무지\\n3. 지원자격 및 우대사항\\n4. 전형절차 및 주요일정 순서로 깔끔하게 정리한 요약문"
 }}
 """
     for attempt in range(3):
@@ -271,7 +266,7 @@ def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -
                 contents=prompt,
                 config=types.GenerateContentConfig(response_mime_type="application/json"),
             )
-            time.sleep(4)  # 무료 티어 분당 요청 한도(RPM) 초과 방지
+            time.sleep(4)  # 무료 티어 분당 호출 제한 방지
             return json.loads(response.text)
         except Exception as e:
             if "429" in str(e) and attempt < 2:
@@ -282,11 +277,12 @@ def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -
 
 
 def upload_to_notion(item: dict, detail: dict, ai_result: dict, final_url: str):
-    """노션 13개 속성에 맞춰 새 행 생성 ('부분적합'은 제목에도 별도 표시)"""
     notice_id = str(item.get("recrutPblntSn") or "")
     judgment = ai_result.get("judgment") or "부분적합"
-    raw_title = item.get("recrutPbancTtl") or "제목 없음"
+    if judgment not in ("적합", "부분적합", "부적합"):
+        judgment = "부분적합"
 
+    raw_title = item.get("recrutPbancTtl") or "제목 없음"
     display_title = f"[부분적합] {raw_title}" if judgment == "부분적합" else raw_title
     icon_emoji = "✅" if judgment == "적합" else "🔶"
 
@@ -373,7 +369,8 @@ def upload_empty_notice_to_notion(checked_count: int):
 def main():
     now_kst = datetime.now(KST)
     today_iso = now_kst.strftime("%Y-%m-%d")
-    cutoff_date = (now_kst - timedelta(days=3)).strftime("%Y-%m-%d")
+    daily_cutoff = (now_kst - timedelta(days=3)).strftime("%Y-%m-%d")
+    initial_cutoff = (now_kst - timedelta(days=90)).strftime("%Y-%m-%d")
 
     initial_run = is_database_empty()
     if initial_run:
@@ -381,20 +378,27 @@ def main():
         max_pages = 10
     else:
         print("일일 실행 모드: 최근 3일 이내 등록된 신규 공고를 확인합니다.")
-        max_pages = 2
+        max_pages = 3
 
     all_items = []
     for page in range(1, max_pages + 1):
-        params = {**BASE_SEARCH_PARAMS, "pageNo": page}
-        data = call_alio_post(ALIO_LIST_URL, params)
-        page_items = extract_items(data)
+        payload = {
+            "serviceKey": ALIO_KEY,
+            "type": "json",
+            "pageNo": page,
+            "numOfRows": 100,
+        }
+        page_items = call_alio_post(ALIO_LIST_URL, payload)
         if not page_items:
             break
         all_items.extend(page_items)
-        if len(page_items) < BASE_SEARCH_PARAMS["numOfRows"]:
+
+        last_reg = format_date(page_items[-1].get("pbancBgngYmd"))
+        limit_date = initial_cutoff if initial_run else daily_cutoff
+        if last_reg and last_reg < limit_date:
             break
 
-    print(f"API에서 조회된 목록 수: {len(all_items)}건")
+    print(f"API에서 가져온 전체 공고 수: {len(all_items)}건")
 
     checked_count = 0
     uploaded_count = 0
@@ -407,17 +411,29 @@ def main():
         end_date = format_date(item.get("pbancEndYmd"))
         ongoing_yn = str(item.get("ongoingYn") or "").upper()
 
-        # 1) 이미 마감된 공고 제외
+        # 1) 마감된 공고 제외
         if ongoing_yn == "N":
             continue
         if end_date and end_date < today_iso:
             continue
 
-        # 2) 초기 실행이 아닐 때만 최근 3일 이전 공고 건너뜀
-        if not initial_run and reg_date and reg_date < cutoff_date:
+        # 2) 서울 근무 필터 (R3010 또는 '서울')
+        rgn_code = str(item.get("workRgnLst") or "")
+        rgn_name = str(item.get("workRgnNmLst") or "")
+        if "R3010" not in rgn_code and "서울" not in rgn_name:
             continue
 
-        # 3) 이미 노션에 올라간 공고 중복 제외
+        # 3) 신입 또는 신입+경력 필터 (R2010, R2030 또는 '신입')
+        rec_code = str(item.get("recrutSe") or "")
+        rec_name = str(item.get("recrutSeNm") or "")
+        if not any(k in rec_code for k in ("R2010", "R2030")) and "신입" not in rec_name:
+            continue
+
+        # 4) 일일 실행일 경우 최근 3일 이내 공고만 확인
+        if not initial_run and reg_date and reg_date < daily_cutoff:
+            continue
+
+        # 5) 이미 노션에 올라간 공고 중복 제외
         if not notice_id or is_already_in_notion(notice_id):
             continue
 
@@ -426,12 +442,11 @@ def main():
         # 상세 조회 API 호출
         detail = {}
         try:
-            d_resp = call_alio_post(
+            detail_items = call_alio_post(
                 ALIO_DETAIL_URL,
                 {"serviceKey": ALIO_KEY, "type": "json", "recrutPblntSn": notice_id},
             )
-            detail_items = extract_items(d_resp)
-            detail = detail_items[0] if detail_items else (d_resp if isinstance(d_resp, dict) else {})
+            detail = detail_items[0] if detail_items else {}
         except Exception as e:
             print(f"상세 조회 실패 ({notice_id}): {e}")
 
@@ -468,11 +483,9 @@ def main():
             upload_to_notion(item, detail, ai_result, final_url)
             uploaded_count += 1
 
+    print(f"서울+신입+미마감 검토 대상: {checked_count}건 / 최종 업로드: {uploaded_count}건")
     if uploaded_count == 0:
-        print("조건에 맞는 신규 공고가 없어 노션에 알림을 기록합니다.")
         upload_empty_notice_to_notion(checked_count)
-    else:
-        print(f"총 {uploaded_count}건의 공고를 노션에 업로드했습니다.")
 
 
 if __name__ == "__main__":
