@@ -1,5 +1,6 @@
 import os
 import io
+import re
 import time
 import json
 import zipfile
@@ -17,7 +18,8 @@ from google.genai import types
 # ==========================================
 # 1. 사용자 설정 영역
 # ==========================================
-ALIO_KEY = unquote(os.environ["ALIO_API_KEY"].strip())
+RAW_ALIO_KEY = os.environ["ALIO_API_KEY"].strip()
+DECODED_ALIO_KEY = unquote(RAW_ALIO_KEY)
 GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
 NOTION_TOKEN = os.environ["NOTION_TOKEN"].strip()
 NOTION_DB_ID = os.environ["NOTION_DB_ID"].strip()
@@ -25,6 +27,7 @@ NOTION_DB_ID = os.environ["NOTION_DB_ID"].strip()
 BASE_DOMAIN = "https://opendata.alio.go.kr"
 ALIO_LIST_URL = f"{BASE_DOMAIN}/new/v1/recruit/list.do"
 ALIO_DETAIL_URL = f"{BASE_DOMAIN}/new/v1/recruit/detail.do"
+JOB_ALIO_WEB = "https://job.alio.go.kr"
 
 # 2차 AI(Gemini) 정밀 판별 조건 (행정·사무·경영·조사·통계·데이터 직렬 포함)
 MY_CRITERIA = """
@@ -55,7 +58,7 @@ MY_CRITERIA = """
 """
 
 # ==========================================
-# 2. 초기화 및 노션 / API 도우미
+# 2. 초기화 및 노션 / API / 웹 수집 도우미
 # ==========================================
 gemini_client = genai.Client(api_key=GEMINI_KEY)
 KST = timezone(timedelta(hours=9))
@@ -93,6 +96,25 @@ def create_notion_page(payload: dict) -> dict:
     return resp.json()
 
 
+def xml_to_dict_list(xml_text: str) -> list:
+    """오픈 API가 XML로 응답할 경우 공고 딕셔너리 리스트로 변환"""
+    items = []
+    try:
+        root = ET.fromstring(xml_text)
+        for node in root.iter():
+            tag = node.tag.split("}")[-1]
+            if tag in ("item", "result", "row", "data") and len(list(node)) > 2:
+                row = {}
+                for child in node:
+                    c_tag = child.tag.split("}")[-1]
+                    row[c_tag] = (child.text or "").strip()
+                if any(k in row for k in ("recrutPblntSn", "recrutPbancTtl", "instNm")):
+                    items.append(row)
+    except Exception:
+        pass
+    return items
+
+
 def find_item_list(obj) -> list:
     """응답 JSON 내부 어디에 있든 공고 데이터 리스트를 자동으로 찾아 추출"""
     if isinstance(obj, list):
@@ -114,32 +136,136 @@ def find_item_list(obj) -> list:
     return []
 
 
-def call_alio_post(url: str, payload: dict) -> list:
-    """잡알리오 POST API 호출 (Query / Form / JSON 3가지 방식 자동 시도)"""
-    headers = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
-    attempts = [
-        ("params", lambda: requests.post(url, params=payload, headers=headers, timeout=25)),
-        ("form", lambda: requests.post(url, data=payload, headers=headers, timeout=25)),
-        ("json", lambda: requests.post(url, json=payload, headers=headers, timeout=25)),
-    ]
+def call_alio_post(url: str, base_payload: dict) -> tuple[list, str]:
+    """잡알리오 POST API 호출 (키 형식 · 전송 방식 · JSON/XML 응답 모두 대응)"""
+    last_log = ""
+    keys_to_try = [DECODED_ALIO_KEY] if DECODED_ALIO_KEY == RAW_ALIO_KEY else [DECODED_ALIO_KEY, RAW_ALIO_KEY]
 
-    last_preview = ""
-    for mode, req_fn in attempts:
+    for key_val in keys_to_try:
+        payload = {**base_payload, "serviceKey": key_val, "type": "json", "resultType": "json"}
+        headers_base = {
+            "Accept": "application/json, application/xml, text/xml, */*",
+            "User-Agent": "Mozilla/5.0",
+            "serviceKey": key_val,
+        }
+        attempts = [
+            ("params", lambda: requests.post(url, params=payload, headers=headers_base, timeout=25)),
+            ("form", lambda: requests.post(url, data=payload, headers=headers_base, timeout=25)),
+            ("json", lambda: requests.post(url, json=payload, headers=headers_base, timeout=25)),
+        ]
+        for mode, req_fn in attempts:
+            try:
+                resp = req_fn()
+                text = resp.text.strip()
+                if resp.status_code != 200:
+                    last_log = f"[{mode}] HTTP {resp.status_code}: {text[:200]}"
+                    continue
+                if text.startswith("<"):
+                    xml_items = xml_to_dict_list(text)
+                    if xml_items:
+                        return xml_items, "OK(XML)"
+                    last_log = f"[{mode}] XML 응답: {text[:250]}"
+                    continue
+                data = resp.json()
+                items = find_item_list(data)
+                if items:
+                    return items, "OK(JSON)"
+                last_log = f"[{mode}] 200 OK 빈 결과: {json.dumps(data, ensure_ascii=False)[:250]}"
+            except Exception as e:
+                last_log = f"[{mode}] 예외: {e}"
+
+    return [], last_log
+
+
+def scrape_job_alio_web(max_pages: int = 8) -> list:
+    """오픈 API가 비어있을 때 잡알리오 공식 웹(job.alio.go.kr)에서 진행중 서울+신입 공고 직접 수집"""
+    print("잡알리오 공식 웹(job.alio.go.kr) 직접 수집 모드로 전환합니다.")
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": f"{JOB_ALIO_WEB}/recruit.do",
+    })
+
+    seen_ids = set()
+    collected = []
+
+    for page in range(1, max_pages + 1):
         try:
-            resp = req_fn()
+            # 서울(R3010) + 신입/신입+경력(R2010,R2030) + 진행중(ing=2) 조건으로 목록 요청
+            form_data = {
+                "pageNo": str(page),
+                "ing": "2",
+                "work_rgn_lst": "R3010",
+                "recrut_se": "R2010,R2030",
+            }
+            resp = session.post(f"{JOB_ALIO_WEB}/recruit.do", data=form_data, timeout=20)
             if resp.status_code != 200:
-                last_preview = f"[{mode}] HTTP {resp.status_code}: {resp.text[:200]}"
-                continue
-            data = resp.json()
-            items = find_item_list(data)
-            if items:
-                return items
-            last_preview = f"[{mode}] 200 OK 응답 내용: {json.dumps(data, ensure_ascii=False)[:250]}"
-        except Exception as e:
-            last_preview = f"[{mode}] 예외: {e}"
+                resp = session.get(f"{JOB_ALIO_WEB}/recruit.do", params=form_data, timeout=20)
 
-    print(f"API 목록 비어있음 ({url.split('/')[-1]}): {last_preview}")
-    return []
+            page_ids = re.findall(r"(?:recruitview\.do\?idx=|fnDetail\(['\"]?)(\d{5,8})", resp.text)
+            new_ids = [nid for nid in dict.fromkeys(page_ids) if nid not in seen_ids]
+            if not new_ids:
+                break
+
+            for nid in new_ids:
+                seen_ids.add(nid)
+                detail_url = f"{JOB_ALIO_WEB}/recruitview.do?idx={nid}"
+                d_resp = session.get(detail_url, timeout=20)
+                soup = BeautifulSoup(d_resp.text, "html.parser")
+
+                # 테이블(th/td) 정보 파싱
+                meta = {}
+                for tr in soup.find_all("tr"):
+                    ths = tr.find_all("th")
+                    tds = tr.find_all("td")
+                    for th, td in zip(ths, tds):
+                        k = th.get_text(strip=True)
+                        v = td.get_text(" ", strip=True)
+                        meta[k] = v
+
+                title_el = soup.find(["h3", "h4", "strong"], class_=re.compile(r"tit|subject", re.I))
+                title = title_el.get_text(strip=True) if title_el else (meta.get("채용제목") or meta.get("공고명") or f"잡알리오 공고 {nid}")
+                inst = meta.get("기관명") or ""
+                rgn = meta.get("근무지") or meta.get("근무지역") or ""
+                rec_se = meta.get("채용구분") or meta.get("경력구분") or "신입"
+                hire_type = meta.get("고용형태") or ""
+                ncs = meta.get("채용분야") or meta.get("NCS분류") or ""
+                period = meta.get("접수기간") or meta.get("공고기간") or ""
+                dates = re.findall(r"20\d{2}[.-]\d{2}[.-]\d{2}", period)
+
+                # 첨부파일 링크 수집
+                files = []
+                for a in soup.find_all("a", href=True):
+                    href = a["href"]
+                    fname = a.get_text(strip=True)
+                    if any(ext in fname.lower() for ext in (".pdf", ".hwp", ".hwpx")) or "fileDown" in href or "download" in href.lower():
+                        full_f_url = href if href.startswith("http") else f"{JOB_ALIO_WEB}{href if href.startswith('/') else '/' + href}"
+                        files.append({"atchFileUrl": full_f_url, "atchFileNm": fname, "atchType": "A"})
+
+                for tag in soup(["script", "style", "nav", "footer", "header"]):
+                    tag.decompose()
+                body_text = soup.get_text(separator="\n", strip=True)[:8000]
+
+                collected.append({
+                    "recrutPblntSn": nid,
+                    "recrutPbancTtl": title,
+                    "instNm": inst,
+                    "workRgnNmLst": rgn or "서울",
+                    "recrutSeNm": rec_se,
+                    "hireTypeNmLst": hire_type,
+                    "ncsCdNmLst": ncs,
+                    "pbancBgngYmd": dates[0] if len(dates) >= 1 else "",
+                    "pbancEndYmd": dates[-1] if len(dates) >= 2 else (dates[0] if dates else ""),
+                    "srcUrl": detail_url,
+                    "_web_body": body_text,
+                    "_web_files": files,
+                })
+        except Exception as e:
+            print(f"웹 수집 {page}페이지 오류: {e}")
+            break
+
+    print(f"잡알리오 웹에서 수집된 공고 수: {len(collected)}건")
+    return collected
 
 
 def normalize_url(url: str) -> str:
@@ -163,7 +289,7 @@ def format_date(raw_date: str):
 def to_multi_select(raw_str: str) -> list:
     if not raw_str:
         return []
-    return [{"name": part.strip()} for part in str(raw_str).split(",") if part.strip()]
+    return [{"name": part.strip()[:90]} for part in str(raw_str).split(",") if part.strip()]
 
 
 def is_database_empty() -> bool:
@@ -266,12 +392,12 @@ def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -
                 contents=prompt,
                 config=types.GenerateContentConfig(response_mime_type="application/json"),
             )
-            time.sleep(4)  # 무료 티어 분당 호출 제한 방지
+            time.sleep(4.5)  # 무료 티어 분당 호출 제한(15 RPM) 보호
             return json.loads(response.text)
         except Exception as e:
             if "429" in str(e) and attempt < 2:
-                print("AI 무료 호출 속도 제한 대기 중 (20초)...")
-                time.sleep(20)
+                print("AI 무료 호출 속도 제한 대기 중 (25초)...")
+                time.sleep(25)
             else:
                 raise
 
@@ -290,11 +416,11 @@ def upload_to_notion(item: dict, detail: dict, ai_result: dict, final_url: str):
     nope = item.get("recrutNope") if item.get("recrutNope") is not None else detail.get("recrutNope", 0)
 
     properties = {
-        "공고명": {"title": [{"text": {"content": display_title}}]},
+        "공고명": {"title": [{"text": {"content": display_title[:200]}}]},
         "적합판정": {"select": {"name": judgment}},
         "지원상태": {"select": {"name": "검토전"}},
-        "기관명": {"rich_text": [{"text": {"content": item.get("instNm") or ""}}]},
-        "채용구분": {"select": {"name": recrut_se}},
+        "기관명": {"rich_text": [{"text": {"content": (item.get("instNm") or "")[:200]}}]},
+        "채용구분": {"select": {"name": recrut_se[:90]}},
         "고용형태": {"multi_select": to_multi_select(item.get("hireTypeNmLst") or detail.get("hireTypeNmLst"))},
         "근무지": {"multi_select": to_multi_select(item.get("workRgnNmLst") or detail.get("workRgnNmLst"))},
         "NCS 직무": {"multi_select": to_multi_select(item.get("ncsCdNmLst") or detail.get("ncsCdNmLst"))},
@@ -318,7 +444,7 @@ def upload_to_notion(item: dict, detail: dict, ai_result: dict, final_url: str):
                 "object": "block",
                 "type": "callout",
                 "callout": {
-                    "rich_text": [{"type": "text", "text": {"content": f"[{judgment}] {ai_result.get('reason', '')}"}}],
+                    "rich_text": [{"type": "text", "text": {"content": f"[{judgment}] {ai_result.get('reason', '')}"[:1900]}}],
                     "icon": {"emoji": icon_emoji},
                 },
             },
@@ -326,22 +452,31 @@ def upload_to_notion(item: dict, detail: dict, ai_result: dict, final_url: str):
                 "object": "block",
                 "type": "paragraph",
                 "paragraph": {
-                    "rich_text": [{"type": "text", "text": {"content": ai_result.get("summary", "")[:2000]}}]
+                    "rich_text": [{"type": "text", "text": {"content": ai_result.get("summary", "")[:1900]}}]
                 },
             },
         ],
     })
 
 
-def upload_empty_notice_to_notion(checked_count: int):
+def upload_notice_alert_to_notion(checked_count: int, raw_total: int, api_diag: str):
     now_kst = datetime.now(KST)
     today_iso = now_kst.strftime("%Y-%m-%d")
     today_label = now_kst.strftime("%m/%d")
 
+    if raw_total == 0:
+        title = f"⚠️ [{today_label}] 잡알리오 데이터 수신 실패 (점검 필요)"
+        detail_msg = f"잡알리오 서버에서 데이터를 받아오지 못했습니다. (상세: {api_diag[:300]})"
+        emoji = "⚠️"
+    else:
+        title = f"📭 [{today_label}] 조건에 맞는 신규 공고 없음"
+        detail_msg = f"{today_iso} 자동 점검 완료: 새로 확인된 서울+신입 공고 {checked_count}건 중 지원 조건에 맞는 공고가 없었습니다."
+        emoji = "🔔"
+
     create_notion_page({
         "parent": {"database_id": NOTION_DB_ID},
         "properties": {
-            "공고명": {"title": [{"text": {"content": f"📭 [{today_label}] 조건에 맞는 신규 공고 없음"}}]},
+            "공고명": {"title": [{"text": {"content": title}}]},
             "적합판정": {"select": {"name": "알림"}},
             "지원상태": {"select": {"name": "패스"}},
             "기관명": {"rich_text": [{"text": {"content": "자동화 시스템 알림"}}]},
@@ -352,11 +487,8 @@ def upload_empty_notice_to_notion(checked_count: int):
                 "object": "block",
                 "type": "callout",
                 "callout": {
-                    "rich_text": [{
-                        "type": "text",
-                        "text": {"content": f"{today_iso} 자동 점검 완료: 새로 확인된 공고 {checked_count}건 중 조건에 맞는 공고가 없었습니다."},
-                    }],
-                    "icon": {"emoji": "🔔"},
+                    "rich_text": [{"type": "text", "text": {"content": detail_msg}}],
+                    "icon": {"emoji": emoji},
                 },
             }
         ],
@@ -380,25 +512,30 @@ def main():
         print("일일 실행 모드: 최근 3일 이내 등록된 신규 공고를 확인합니다.")
         max_pages = 3
 
+    # 1차: 오픈 API로 목록 조회
     all_items = []
+    api_diag = ""
     for page in range(1, max_pages + 1):
         payload = {
-            "serviceKey": ALIO_KEY,
-            "type": "json",
             "pageNo": page,
             "numOfRows": 100,
+            "ongoingYn": "Y",
+            "pbancBgngYmd": initial_cutoff.replace("-", "") if initial_run else daily_cutoff.replace("-", ""),
+            "pbancEndYmd": today_iso.replace("-", ""),
         }
-        page_items = call_alio_post(ALIO_LIST_URL, payload)
+        page_items, diag = call_alio_post(ALIO_LIST_URL, payload)
+        api_diag = diag
         if not page_items:
             break
         all_items.extend(page_items)
-
-        last_reg = format_date(page_items[-1].get("pbancBgngYmd"))
-        limit_date = initial_cutoff if initial_run else daily_cutoff
-        if last_reg and last_reg < limit_date:
+        if len(page_items) < 100:
             break
 
-    print(f"API에서 가져온 전체 공고 수: {len(all_items)}건")
+    print(f"오픈 API 조회 건수: {len(all_items)}건 ({api_diag})")
+
+    # 2차: 오픈 API가 0건일 경우 잡알리오 공식 웹에서 직접 수집
+    if not all_items:
+        all_items = scrape_job_alio_web(max_pages=8 if initial_run else 2)
 
     checked_count = 0
     uploaded_count = 0
@@ -417,19 +554,19 @@ def main():
         if end_date and end_date < today_iso:
             continue
 
-        # 2) 서울 근무 필터 (R3010 또는 '서울')
+        # 2) 서울 근무 필터
         rgn_code = str(item.get("workRgnLst") or "")
         rgn_name = str(item.get("workRgnNmLst") or "")
         if "R3010" not in rgn_code and "서울" not in rgn_name:
             continue
 
-        # 3) 신입 또는 신입+경력 필터 (R2010, R2030 또는 '신입')
+        # 3) 신입 또는 신입+경력 필터
         rec_code = str(item.get("recrutSe") or "")
         rec_name = str(item.get("recrutSeNm") or "")
         if not any(k in rec_code for k in ("R2010", "R2030")) and "신입" not in rec_name:
             continue
 
-        # 4) 일일 실행일 경우 최근 3일 이내 공고만 확인
+        # 4) 일일 실행일 경우 최근 3일 이내 공고만 확인 (초기 실행 시엔 전체 확인)
         if not initial_run and reg_date and reg_date < daily_cutoff:
             continue
 
@@ -439,30 +576,32 @@ def main():
 
         checked_count += 1
 
-        # 상세 조회 API 호출
+        # 상세 정보 수집 (웹 직접 수집본이 있으면 우선 활용, 아니면 상세 API 호출)
         detail = {}
-        try:
-            detail_items = call_alio_post(
-                ALIO_DETAIL_URL,
-                {"serviceKey": ALIO_KEY, "type": "json", "recrutPblntSn": notice_id},
-            )
-            detail = detail_items[0] if detail_items else {}
-        except Exception as e:
-            print(f"상세 조회 실패 ({notice_id}): {e}")
+        if "_web_body" in item:
+            detail["files"] = item.get("_web_files", [])
+        else:
+            try:
+                detail_items, _ = call_alio_post(ALIO_DETAIL_URL, {"recrutPblntSn": notice_id})
+                detail = detail_items[0] if detail_items else {}
+            except Exception as e:
+                print(f"상세 조회 실패 ({notice_id}): {e}")
 
         hire_type = item.get("hireTypeNmLst") or detail.get("hireTypeNmLst") or ""
         src_url = normalize_url(detail.get("srcUrl") or item.get("srcUrl") or "")
-        final_url = src_url if src_url.startswith("http") else f"https://job.alio.go.kr/recruitview.do?idx={notice_id}"
+        final_url = src_url if src_url.startswith("http") else f"{JOB_ALIO_WEB}/recruitview.do?idx={notice_id}"
 
         texts = [
+            item.get("_web_body", ""),
             f"채용직무(NCS): {detail.get('ncsCdNmLst') or item.get('ncsCdNmLst') or ''}",
             f"학력조건: {detail.get('acbgCondNmLst') or item.get('acbgCondNmLst') or ''}",
             f"지원자격: {detail.get('aplyQlfcCn') or item.get('aplyQlfcCn') or ''}",
             f"우대내용: {detail.get('prefCn') or item.get('prefCn') or ''}",
             f"우대조건: {detail.get('prefCondCn') or item.get('prefCondCn') or ''}",
             f"전형절차: {detail.get('scrnprcdrMthdExpln') or item.get('scrnprcdrMthdExpln') or ''}",
-            extract_text_from_url(src_url),
         ]
+        if "_web_body" not in item:
+            texts.append(extract_text_from_url(src_url))
 
         for f in (detail.get("files") or []):
             if isinstance(f, dict):
@@ -485,7 +624,7 @@ def main():
 
     print(f"서울+신입+미마감 검토 대상: {checked_count}건 / 최종 업로드: {uploaded_count}건")
     if uploaded_count == 0:
-        upload_empty_notice_to_notion(checked_count)
+        upload_notice_alert_to_notion(checked_count, len(all_items), api_diag)
 
 
 if __name__ == "__main__":
