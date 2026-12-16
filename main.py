@@ -29,6 +29,9 @@ ALIO_LIST_URL = f"{BASE_DOMAIN}/new/v1/recruit/list.do"
 ALIO_DETAIL_URL = f"{BASE_DOMAIN}/new/v1/recruit/detail.do"
 JOB_ALIO_WEB = "https://job.alio.go.kr"
 
+# Google AI Studio 최신 무료 티어 모델
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+
 # 2차 AI(Gemini) 정밀 판별 조건 (행정·사무·경영·조사·통계·데이터 직렬 포함)
 MY_CRITERIA = """
 공고의 상세 내용과 첨부파일을 읽고 아래 기준에 따라 '적합', '부분적합', '부적합' 중 하나로 판정하라.
@@ -69,6 +72,11 @@ NOTION_HEADERS = {
     "Content-Type": "application/json",
 }
 
+ALIO_WEB_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Referer": f"{JOB_ALIO_WEB}/recruit.do",
+}
+
 
 def query_notion_db(payload: dict) -> dict:
     resp = requests.post(
@@ -97,7 +105,6 @@ def create_notion_page(payload: dict) -> dict:
 
 
 def xml_to_dict_list(xml_text: str) -> list:
-    """오픈 API가 XML로 응답할 경우 공고 딕셔너리 리스트로 변환"""
     items = []
     try:
         root = ET.fromstring(xml_text)
@@ -116,7 +123,6 @@ def xml_to_dict_list(xml_text: str) -> list:
 
 
 def find_item_list(obj) -> list:
-    """응답 JSON 내부 어디에 있든 공고 데이터 리스트를 자동으로 찾아 추출"""
     if isinstance(obj, list):
         if obj and isinstance(obj[0], dict):
             return obj
@@ -137,7 +143,7 @@ def find_item_list(obj) -> list:
 
 
 def call_alio_post(url: str, base_payload: dict) -> tuple[list, str]:
-    """잡알리오 POST API 호출 (키 형식 · 전송 방식 · JSON/XML 응답 모두 대응)"""
+    """잡알리오 POST API 호출 (서버 타임아웃 시 즉시 백업 모드로 전환)"""
     last_log = ""
     keys_to_try = [DECODED_ALIO_KEY] if DECODED_ALIO_KEY == RAW_ALIO_KEY else [DECODED_ALIO_KEY, RAW_ALIO_KEY]
 
@@ -149,28 +155,30 @@ def call_alio_post(url: str, base_payload: dict) -> tuple[list, str]:
             "serviceKey": key_val,
         }
         attempts = [
-            ("params", lambda: requests.post(url, params=payload, headers=headers_base, timeout=25)),
-            ("form", lambda: requests.post(url, data=payload, headers=headers_base, timeout=25)),
-            ("json", lambda: requests.post(url, json=payload, headers=headers_base, timeout=25)),
+            ("params", lambda: requests.post(url, params=payload, headers=headers_base, timeout=15)),
+            ("form", lambda: requests.post(url, data=payload, headers=headers_base, timeout=15)),
+            ("json", lambda: requests.post(url, json=payload, headers=headers_base, timeout=15)),
         ]
         for mode, req_fn in attempts:
             try:
                 resp = req_fn()
                 text = resp.text.strip()
                 if resp.status_code != 200:
-                    last_log = f"[{mode}] HTTP {resp.status_code}: {text[:200]}"
+                    last_log = f"[{mode}] HTTP {resp.status_code}"
                     continue
                 if text.startswith("<"):
                     xml_items = xml_to_dict_list(text)
                     if xml_items:
                         return xml_items, "OK(XML)"
-                    last_log = f"[{mode}] XML 응답: {text[:250]}"
+                    last_log = f"[{mode}] XML 응답: {text[:200]}"
                     continue
                 data = resp.json()
+                if str(data.get("resultCode")) == "5" or "TIMEOUT" in str(data.get("resultMsgEng", "")):
+                    return [], "API 서버 타임아웃(웹 수집 전환)"
                 items = find_item_list(data)
                 if items:
                     return items, "OK(JSON)"
-                last_log = f"[{mode}] 200 OK 빈 결과: {json.dumps(data, ensure_ascii=False)[:250]}"
+                last_log = f"[{mode}] 빈 결과: {json.dumps(data, ensure_ascii=False)[:200]}"
             except Exception as e:
                 last_log = f"[{mode}] 예외: {e}"
 
@@ -178,20 +186,16 @@ def call_alio_post(url: str, base_payload: dict) -> tuple[list, str]:
 
 
 def scrape_job_alio_web(max_pages: int = 8) -> list:
-    """오픈 API가 비어있을 때 잡알리오 공식 웹(job.alio.go.kr)에서 진행중 서울+신입 공고 직접 수집"""
+    """잡알리오 공식 웹(job.alio.go.kr)에서 진행중 서울+신입 공고 직접 수집"""
     print("잡알리오 공식 웹(job.alio.go.kr) 직접 수집 모드로 전환합니다.")
     session = requests.Session()
-    session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Referer": f"{JOB_ALIO_WEB}/recruit.do",
-    })
+    session.headers.update(ALIO_WEB_HEADERS)
 
     seen_ids = set()
     collected = []
 
     for page in range(1, max_pages + 1):
         try:
-            # 서울(R3010) + 신입/신입+경력(R2010,R2030) + 진행중(ing=2) 조건으로 목록 요청
             form_data = {
                 "pageNo": str(page),
                 "ing": "2",
@@ -213,7 +217,6 @@ def scrape_job_alio_web(max_pages: int = 8) -> list:
                 d_resp = session.get(detail_url, timeout=20)
                 soup = BeautifulSoup(d_resp.text, "html.parser")
 
-                # 테이블(th/td) 정보 파싱
                 meta = {}
                 for tr in soup.find_all("tr"):
                     ths = tr.find_all("th")
@@ -233,12 +236,16 @@ def scrape_job_alio_web(max_pages: int = 8) -> list:
                 period = meta.get("접수기간") or meta.get("공고기간") or ""
                 dates = re.findall(r"20\d{2}[.-]\d{2}[.-]\d{2}", period)
 
-                # 첨부파일 링크 수집
+                # 공고문/직무기술서 첨부파일만 선별 (응시원서·반환청구서·zip 제외)
                 files = []
+                skip_words = ("응시원서", "입사지원서", "제출서류", "반환청구서", "개인정보", "동의서", "서약서")
                 for a in soup.find_all("a", href=True):
                     href = a["href"]
                     fname = a.get_text(strip=True)
-                    if any(ext in fname.lower() for ext in (".pdf", ".hwp", ".hwpx")) or "fileDown" in href or "download" in href.lower():
+                    lower_f = fname.lower()
+                    if any(w in fname for w in skip_words) or lower_f.endswith(".zip"):
+                        continue
+                    if any(ext in lower_f for ext in (".pdf", ".hwp", ".hwpx")) or "fileDown" in href or "download" in href.lower():
                         full_f_url = href if href.startswith("http") else f"{JOB_ALIO_WEB}{href if href.startswith('/') else '/' + href}"
                         files.append({"atchFileUrl": full_f_url, "atchFileNm": fname, "atchType": "A"})
 
@@ -289,7 +296,8 @@ def format_date(raw_date: str):
 def to_multi_select(raw_str: str) -> list:
     if not raw_str:
         return []
-    return [{"name": part.strip()[:90]} for part in str(raw_str).split(",") if part.strip()]
+    parts = re.split(r"[,/]", str(raw_str))
+    return [{"name": part.strip()[:90]} for part in parts if part.strip()]
 
 
 def is_database_empty() -> bool:
@@ -313,7 +321,7 @@ def extract_text_from_file(file_url: str, filename: str) -> str:
     if not file_url:
         return ""
     try:
-        resp = requests.get(file_url, timeout=25)
+        resp = requests.get(file_url, headers=ALIO_WEB_HEADERS, timeout=25)
         resp.raise_for_status()
         file_bytes = resp.content
         lower_name = filename.lower()
@@ -354,7 +362,7 @@ def extract_text_from_url(url: str) -> str:
     if not url or not url.startswith("http"):
         return ""
     try:
-        resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        resp = requests.get(url, timeout=15, headers=ALIO_WEB_HEADERS)
         soup = BeautifulSoup(resp.text, "html.parser")
         for tag in soup(["script", "style", "nav", "footer", "header"]):
             tag.decompose()
@@ -388,16 +396,16 @@ def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -
     for attempt in range(3):
         try:
             response = gemini_client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=GEMINI_MODEL,
                 contents=prompt,
                 config=types.GenerateContentConfig(response_mime_type="application/json"),
             )
-            time.sleep(4.5)  # 무료 티어 분당 호출 제한(15 RPM) 보호
+            time.sleep(2.5)
             return json.loads(response.text)
         except Exception as e:
             if "429" in str(e) and attempt < 2:
-                print("AI 무료 호출 속도 제한 대기 중 (25초)...")
-                time.sleep(25)
+                print("AI 무료 호출 속도 제한 대기 중 (20초)...")
+                time.sleep(20)
             else:
                 raise
 
@@ -563,7 +571,7 @@ def main():
         # 3) 신입 또는 신입+경력 필터
         rec_code = str(item.get("recrutSe") or "")
         rec_name = str(item.get("recrutSeNm") or "")
-        if not any(k in rec_code for k in ("R2010", "R2030")) and "신입" not in rec_name:
+        if not any(k in rec_code for k in ("R2010", "R2030")) and "신입" not in rec_name and "무관" not in rec_name:
             continue
 
         # 4) 일일 실행일 경우 최근 3일 이내 공고만 확인 (초기 실행 시엔 전체 확인)
@@ -576,7 +584,6 @@ def main():
 
         checked_count += 1
 
-        # 상세 정보 수집 (웹 직접 수집본이 있으면 우선 활용, 아니면 상세 API 호출)
         detail = {}
         if "_web_body" in item:
             detail["files"] = item.get("_web_files", [])
