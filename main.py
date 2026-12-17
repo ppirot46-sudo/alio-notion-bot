@@ -7,7 +7,7 @@ import zipfile
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin
 from datetime import datetime, timedelta, timezone
 import requests
 from bs4 import BeautifulSoup
@@ -41,7 +41,7 @@ MY_CRITERIA = """
 공고의 상세 내용과 첨부파일을 읽고 아래 기준에 따라 '적합', '부분적합', '부적합' 중 하나로 판정하라.
 
 [공통 절대 제외 조건 - 아래에 해당하면 무조건 '부적합']
-1. 근무지에 '서울'이 없는 공고
+1. 근무지에 '서울'(또는 전국/수도권/지역무관)이 전혀 없고 지방 근무만 명시된 공고
 2. 신입 지원이 불가능하고 경력직만 뽑는 공고
 3. 아래 허용 직렬이 단 하나도 없고, 순수 이공계/의료/현장 특수직만 채용하는 공고
    - 제외 특수직: 보건직, 간호직, 의료직, 약무직, 토목·건축·전기·기계·화공·환경 등 엔지니어링 기술직, 전문 소프트웨어 개발/보안 전산직, 석·박사 학위 필수 전문연구직, 시설관리·미화·경비·운전·조리 등 기능직
@@ -57,6 +57,7 @@ MY_CRITERIA = """
 [2순위: '부분적합' 판정 기준]
 - 서울 근무 + 신입 지원 가능 + 일반모집 + 위 ①·② 직렬 포함 조건은 충족했으나,
   세부 조건이 다소 특수한 경우 (예: 상경계/통계학 등 특정 전공 학점·학위가 필수 요건으로 걸려 있거나, 단기 계약직/위촉직/체험형 인턴 등 고용 형태가 정규직과 다른 경우, 또는 공고 본문 일부 확인이 필요한 경우).
+- 중요: 공고 본문에 "붙임 참조", "공고문 참조"라고만 적혀 있고 첨부파일 본문이 비어 있어 세부 직렬/자격을 확신할 수 없는 공개채용·일반직 공고는 절대로 '부적합'으로 버리지 말고 '부분적합'으로 판정할 것.
 
 [표기 및 우대사항 규칙]
 - 청년인턴(체험형/채용형) 공고인 경우 reason 맨 앞에 반드시 '[청년인턴] '을 붙일 것.
@@ -65,7 +66,7 @@ MY_CRITERIA = """
 """
 
 # ==========================================
-# 2. 초기화 및 노션 / API / 웹 수집 도우미
+# 2. 초기화 및 공통 유틸리티
 # ==========================================
 gemini_client = genai.Client(api_key=GEMINI_KEY)
 KST = timezone(timedelta(hours=9))
@@ -79,9 +80,167 @@ NOTION_HEADERS = {
 ALIO_WEB_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Referer": f"{JOB_ALIO_WEB}/recruit.do",
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8",
 }
 
+SKIP_FILE_WORDS = (
+    "응시원서", "입사지원서", "지원서", "제출서류", "반환청구서",
+    "개인정보", "동의서", "서약서", "목록표", "양식", "서식",
+    "자기소개서", "자소서", "체크리스트", "위임장", "확인서",
+)
+KEEP_ZIP_WORDS = ("공고", "직무", "채용", "안내", "기술서")
+BAD_INST_WORDS = {
+    "기관명", "채용기관", "소속기관", "상세정보", "채용정보", "잡알리오",
+    "알리오", "공유", "공유하기", "인쇄", "목록", "닫기", "구분", "전체",
+}
+BAD_TITLE_WORDS = {
+    "채용정보", "채용공고", "공고상세", "상세보기", "보기", "바로가기",
+    "목록", "첨부파일", "알림", "잡알리오", "alio", "job-alio",
+    "검색", "로그인", "공지사항", "채용일정", "공고내용", "채용개요",
+}
+SEOUL_ALLOWED_KEYWORDS = (
+    "서울", "전국", "전지역", "수도권", "지역무관", "제한없음",
+    "본사", "본원", "미정", "기타", "R3010",
+)
 
+
+def fix_encoding(resp: requests.Response) -> str:
+    if resp.encoding and resp.encoding.lower() in ("iso-8859-1", "latin-1"):
+        resp.encoding = "utf-8"
+    return resp.text
+
+
+def collapse_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def norm_key(text: str) -> str:
+    return re.sub(r"[\s:：·•※\-\[\]()]+", "", str(text or ""))
+
+
+def clean_text_without_badges(el) -> str:
+    """뱃지·아이콘·D-day 태그만 제거하고 제목 원문 텍스트를 그대로 반환"""
+    if el is None:
+        return ""
+    frag = BeautifulSoup(str(el), "html.parser")
+    badge_re = re.compile(r"\b(badge|icon|ico|dday|d-day|new|state|status|blind|sr-only|hide|hidden|skip)\b", re.I)
+    for tag in frag.find_all(["img", "svg", "button", "i"]):
+        tag.decompose()
+    for tag in list(frag.find_all(True)):
+        if tag.attrs is None:
+            continue
+        cls = " ".join(tag.get("class") or [])
+        if cls and badge_re.search(cls):
+            tag.decompose()
+    return collapse_ws(frag.get_text(" ", strip=True))
+
+
+def is_valid_date_str(date_str: str) -> bool:
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+        return True
+    except Exception:
+        return False
+
+
+def format_date(raw_date: str):
+    if not raw_date:
+        return None
+    dates = extract_all_dates(str(raw_date))
+    if dates:
+        return dates[0]
+    digits = "".join(ch for ch in str(raw_date) if ch.isdigit())
+    if len(digits) >= 8:
+        cand = f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+        if is_valid_date_str(cand):
+            return cand
+    return None
+
+
+def extract_all_dates(text: str) -> list[str]:
+    """다양한 한국식 날짜 표기(점·공백·슬래시·년월일·연도생략 범위)를 YYYY-MM-DD 리스트로 추출"""
+    if not text:
+        return []
+    matches = []
+    full_pattern = re.compile(
+        r"(20[2-3]\d)\s*(?:년|[./-])\s*(0?[1-9]|1[0-2])\s*(?:월|[./-])\s*(0?[1-9]|[12]\d|3[01])(?:\s*일)?"
+    )
+    for m in full_pattern.finditer(text):
+        cand = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+        if is_valid_date_str(cand):
+            matches.append((m.start(), m.end(), cand))
+
+    if not matches:
+        short_y_pattern = re.compile(
+            r"(?<![0-9.])'?(2[4-9]|3[0-5])\s*[./-]\s*(0?[1-9]|1[0-2])\s*[./-]\s*(0?[1-9]|[12]\d|3[01])(?!\d)"
+        )
+        for m in short_y_pattern.finditer(text):
+            cand = f"{2000 + int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+            if is_valid_date_str(cand):
+                matches.append((m.start(), m.end(), cand))
+
+    if not matches:
+        return []
+
+    dates = [r[2] for r in matches]
+    # "2026.12.15 ~ 01.05"처럼 종료일 연도가 생략된 경우 처리
+    if len(matches) == 1:
+        tail = text[matches[0][1]:matches[0][1] + 40]
+        m_tail = re.search(
+            r"[~～\-–]\s*(0?[1-9]|1[0-2])\s*(?:월|[./-])\s*(0?[1-9]|[12]\d|3[01])(?:\s*일)?(?!\d)",
+            tail,
+        )
+        if m_tail:
+            base_y, base_m = int(dates[0][:4]), int(dates[0][5:7])
+            end_m, end_d = int(m_tail.group(1)), int(m_tail.group(2))
+            end_y = base_y + 1 if end_m < base_m else base_y
+            cand = f"{end_y:04d}-{end_m:02d}-{end_d:02d}"
+            if is_valid_date_str(cand):
+                dates.append(cand)
+    return dates
+
+
+def parse_period_or_deadline(text: str, is_deadline_only: bool = False) -> tuple[str, str]:
+    """(start_date, end_date)를 안전하게 분리해 단일 시작일을 마감일로 오인하지 않도록 방지"""
+    if not text:
+        return "", ""
+    dates = extract_all_dates(text)
+    if not dates:
+        return "", ""
+    if len(dates) >= 2:
+        return dates[0], dates[-1]
+    single = dates[0]
+    if is_deadline_only or re.search(r"^[~～]\s*|\b마감\b|\b까지\b", text.strip()):
+        return "", single
+    return single, ""
+
+
+def is_closed_state(state_text: str) -> bool:
+    t = collapse_ws(state_text)
+    if not t:
+        return False
+    if any(w in t for w in ("마감임박", "진행", "접수중", "모집중", "D-", "d-")):
+        return False
+    return t == "마감" or any(w in t for w in ("접수마감", "채용마감", "공고마감", "종료"))
+
+
+def to_multi_select(raw_str: str) -> list:
+    if not raw_str:
+        return []
+    parts = re.split(r"[,/]", str(raw_str))
+    seen = set()
+    out = []
+    for part in parts:
+        clean = collapse_ws(part)[:90]
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append({"name": clean})
+    return out
+
+
+# ==========================================
+# 3. 노션 연동 함수
+# ==========================================
 def query_notion_db(payload: dict) -> dict:
     resp = requests.post(
         f"https://api.notion.com/v1/databases/{NOTION_DB_ID}/query",
@@ -108,6 +267,32 @@ def create_notion_page(payload: dict) -> dict:
     return resp.json()
 
 
+def preload_existing_ids() -> set[str]:
+    """노션 DB에 저장된 모든 '공고 ID'를 한 번에 불러와 중복 조회 속도 개선"""
+    existing = set()
+    cursor = None
+    while True:
+        payload = {
+            "filter": {"property": "공고 ID", "rich_text": {"is_not_empty": True}},
+            "page_size": 100,
+        }
+        if cursor:
+            payload["start_cursor"] = cursor
+        res = query_notion_db(payload)
+        for page in res.get("results", []):
+            rt = page.get("properties", {}).get("공고 ID", {}).get("rich_text", [])
+            nid = "".join(t.get("plain_text", "") for t in rt).strip()
+            if nid:
+                existing.add(nid)
+        if not res.get("has_more"):
+            break
+        cursor = res.get("next_cursor")
+    return existing
+
+
+# ==========================================
+# 4. 잡알리오 오픈 API (빠른 실패 후 웹 수집 전환)
+# ==========================================
 def xml_to_dict_list(xml_text: str) -> list:
     items = []
     try:
@@ -117,8 +302,7 @@ def xml_to_dict_list(xml_text: str) -> list:
             if tag in ("item", "result", "row", "data") and len(list(node)) > 2:
                 row = {}
                 for child in node:
-                    c_tag = child.tag.split("}")[-1]
-                    row[c_tag] = (child.text or "").strip()
+                    row[child.tag.split("}")[-1]] = (child.text or "").strip()
                 if any(k in row for k in ("recrutPblntSn", "recrutPbancTtl", "instNm")):
                     items.append(row)
     except Exception:
@@ -128,9 +312,7 @@ def xml_to_dict_list(xml_text: str) -> list:
 
 def find_item_list(obj) -> list:
     if isinstance(obj, list):
-        if obj and isinstance(obj[0], dict):
-            return obj
-        return []
+        return obj if (obj and isinstance(obj[0], dict)) else []
     if isinstance(obj, dict):
         if any(k in obj for k in ("recrutPblntSn", "recrutPbancTtl", "instNm", "files", "aplyQlfcCn")):
             return [obj]
@@ -147,255 +329,749 @@ def find_item_list(obj) -> list:
 
 
 def call_alio_post(url: str, base_payload: dict) -> tuple[list, str]:
-    """잡알리오 POST API 호출 (서버 타임아웃 시 즉시 백업 모드로 전환)"""
-    last_log = ""
-    keys_to_try = [DECODED_ALIO_KEY] if DECODED_ALIO_KEY == RAW_ALIO_KEY else [DECODED_ALIO_KEY, RAW_ALIO_KEY]
-
-    for key_val in keys_to_try:
-        payload = {**base_payload, "serviceKey": key_val, "type": "json", "resultType": "json"}
-        headers_base = {
-            "Accept": "application/json, application/xml, text/xml, */*",
-            "User-Agent": "Mozilla/5.0",
-            "serviceKey": key_val,
-        }
-        attempts = [
-            ("params", lambda: requests.post(url, params=payload, headers=headers_base, timeout=10)),
-            ("form", lambda: requests.post(url, data=payload, headers=headers_base, timeout=10)),
-            ("json", lambda: requests.post(url, json=payload, headers=headers_base, timeout=10)),
-        ]
-        for mode, req_fn in attempts:
-            try:
-                resp = req_fn()
-                text = resp.text.strip()
-                if resp.status_code != 200:
-                    last_log = f"[{mode}] HTTP {resp.status_code}"
-                    continue
-                if text.startswith("<"):
-                    xml_items = xml_to_dict_list(text)
-                    if xml_items:
-                        return xml_items, "OK(XML)"
-                    last_log = f"[{mode}] XML 응답: {text[:200]}"
-                    continue
-                data = resp.json()
-                if str(data.get("resultCode")) == "5" or "TIMEOUT" in str(data.get("resultMsgEng", "")):
-                    return [], "API 서버 타임아웃(웹 수집 전환)"
-                items = find_item_list(data)
-                if items:
-                    return items, "OK(JSON)"
-                last_log = f"[{mode}] 빈 결과: {json.dumps(data, ensure_ascii=False)[:200]}"
-            except Exception as e:
-                last_log = f"[{mode}] 예외: {e}"
-
-    return [], last_log
+    payload = {**base_payload, "serviceKey": DECODED_ALIO_KEY, "type": "json", "resultType": "json"}
+    headers = {"Accept": "application/json, application/xml, text/xml, */*", "User-Agent": "Mozilla/5.0"}
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=8)
+        text = resp.text.strip()
+        if resp.status_code != 200:
+            return [], f"HTTP {resp.status_code}"
+        if text.startswith("<"):
+            xml_items = xml_to_dict_list(text)
+            return (xml_items, "OK(XML)") if xml_items else ([], "XML 빈 응답")
+        data = resp.json()
+        if str(data.get("resultCode")) == "5" or "TIMEOUT" in str(data.get("resultMsgEng", "")):
+            return [], "API 서버 타임아웃(웹 수집 전환)"
+        items = find_item_list(data)
+        return (items, "OK(JSON)") if items else ([], f"빈 결과({data.get('resultMsg', '')})")
+    except Exception as e:
+        return [], f"API 예외({type(e).__name__})"
 
 
-def scrape_job_alio_web(max_pages: int = 12) -> list:
-    """잡알리오 공식 웹(job.alio.go.kr)에서 진행중 서울+신입 공고 직접 수집"""
-    print("잡알리오 공식 웹(job.alio.go.kr) 직접 수집 모드로 전환합니다.")
-    session = requests.Session()
-    session.headers.update(ALIO_WEB_HEADERS)
+# ==========================================
+# 5. 잡알리오 공식 웹 수집 & 상세 파싱 강화
+# ==========================================
+def extract_notice_id(href: str, onclick: str) -> str:
+    combined = f"{href or ''} {onclick or ''}"
+    m = re.search(r"recruitview\.do\?[^\"'\s]*?[?&]idx=(\d{4,9})", combined, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"(?:fnDetail|goView|goDetail|fn_view|fnView)\s*\(\s*['\"]?(\d{4,9})", combined, re.I)
+    if m:
+        return m.group(1)
+    return ""
 
-    seen_ids = set()
-    collected = []
 
-    for page in range(1, max_pages + 1):
-        try:
-            form_data = {
-                "pageNo": str(page),
-                "ing": "2",
-                "work_rgn_lst": "R3010",
-                "recrut_se": "R2010,R2030",
-            }
-            resp = session.post(f"{JOB_ALIO_WEB}/recruit.do", data=form_data, timeout=20)
-            if resp.status_code != 200:
-                resp = session.get(f"{JOB_ALIO_WEB}/recruit.do", params=form_data, timeout=20)
-
-            page_ids = re.findall(r"(?:recruitview\.do\?idx=|fnDetail\(['\"]?)(\d{5,8})", resp.text)
-            new_ids = [nid for nid in dict.fromkeys(page_ids) if nid not in seen_ids]
-            if not new_ids:
+def map_table_headers(table) -> dict[str, int]:
+    """목록 테이블 thead 열 이름을 읽어 기관명·제목·근무지·등록일·마감일 등의 위치를 동적 파악"""
+    mapping = {}
+    header_tr = None
+    thead = table.find("thead")
+    if thead:
+        header_tr = thead.find("tr")
+    if not header_tr:
+        for tr in table.find_all("tr")[:2]:
+            if tr.find("th"):
+                header_tr = tr
                 break
+    if not header_tr:
+        return mapping
 
-            for nid in new_ids:
-                seen_ids.add(nid)
-                detail_url = f"{JOB_ALIO_WEB}/recruitview.do?idx={nid}"
-                d_resp = session.get(detail_url, timeout=20)
-                soup = BeautifulSoup(d_resp.text, "html.parser")
+    ths = header_tr.find_all(["th", "td"], recursive=False)
+    for idx, th in enumerate(ths):
+        k = norm_key(th.get_text(" ", strip=True))
+        if "기관" in k and "inst" not in mapping:
+            mapping["inst"] = idx
+        elif any(w in k for w in ("공고명", "채용제목", "제목")) and "title" not in mapping:
+            mapping["title"] = idx
+        elif any(w in k for w in ("근무지", "근무지역", "지역")) and "rgn" not in mapping:
+            mapping["rgn"] = idx
+        elif "고용형태" in k and "hire" not in mapping:
+            mapping["hire"] = idx
+        elif any(w in k for w in ("채용구분", "경력")) and "rec" not in mapping:
+            mapping["rec"] = idx
+        elif any(w in k for w in ("채용분야", "직무", "ncs", "NCS")) and "ncs" not in mapping:
+            mapping["ncs"] = idx
+        elif any(w in k for w in ("등록일", "공고일", "게시일", "작성일")) and "reg" not in mapping:
+            mapping["reg"] = idx
+        elif any(w in k for w in ("마감일", "접수마감", "종료일")) and "end" not in mapping:
+            mapping["end"] = idx
+        elif any(w in k for w in ("접수기간", "채용기간", "공고기간", "기간")) and "period" not in mapping:
+            mapping["period"] = idx
+        elif any(w in k for w in ("상태", "진행", "현황")) and "state" not in mapping:
+            mapping["state"] = idx
+    return mapping
 
-                meta = {}
-                for tr in soup.find_all("tr"):
-                    ths = tr.find_all("th")
-                    tds = tr.find_all("td")
-                    for th, td in zip(ths, tds):
-                        k = th.get_text(strip=True)
-                        v = td.get_text(" ", strip=True)
-                        meta[k] = v
 
-                title_el = soup.find(["h3", "h4", "strong"], class_=re.compile(r"tit|subject", re.I))
-                title = title_el.get_text(strip=True) if title_el else (meta.get("채용제목") or meta.get("공고명") or f"잡알리오 공고 {nid}")
-                inst = meta.get("기관명") or ""
-                rgn = meta.get("근무지") or meta.get("근무지역") or ""
-                rec_se = meta.get("채용구분") or meta.get("경력구분") or "신입"
-                hire_type = meta.get("고용형태") or ""
-                ncs = meta.get("채용분야") or meta.get("NCS분류") or ""
-                period = meta.get("접수기간") or meta.get("공고기간") or ""
-                dates = re.findall(r"20\d{2}[.-]\d{2}[.-]\d{2}", period)
+def parse_list_page(html: str) -> list[dict]:
+    """잡알리오 목록 페이지(recruit.do)의 모든 공고 행과 정확히 매핑된 메타 정보 추출"""
+    soup = BeautifulSoup(html, "html.parser")
+    rows = []
+    seen_on_page = set()
+    header_cache = {}
 
-                # 공고문/직무기술서 핵심 첨부파일만 선별 (지원서·목록표·서식·zip 제외)
-                files = []
-                skip_words = ("응시원서", "입사지원서", "제출서류", "반환청구서", "개인정보", "동의서", "서약서", "목록표", "양식", "서식")
-                for a in soup.find_all("a", href=True):
-                    href = a["href"]
-                    fname = a.get_text(strip=True)
-                    lower_f = fname.lower()
-                    if any(w in fname for w in skip_words) or lower_f.endswith(".zip"):
-                        continue
-                    if any(ext in lower_f for ext in (".pdf", ".hwp", ".hwpx")) or "fileDown" in href or "download" in href.lower():
-                        full_f_url = href if href.startswith("http") else f"{JOB_ALIO_WEB}{href if href.startswith('/') else '/' + href}"
-                        files.append({"atchFileUrl": full_f_url, "atchFileNm": fname, "atchType": "A"})
+    for a in soup.find_all("a"):
+        href = a.get("href") or ""
+        onclick = a.get("onclick") or ""
+        nid = extract_notice_id(href, onclick)
+        if not nid or nid in seen_on_page:
+            continue
 
-                for tag in soup(["script", "style", "nav", "footer", "header"]):
-                    tag.decompose()
-                body_text = soup.get_text(separator="\n", strip=True)[:8000]
+        tr = a.find_parent("tr")
+        table = tr.find_parent("table") if tr else None
+        if table is not None and id(table) not in header_cache:
+            header_cache[id(table)] = map_table_headers(table)
+        hmap = header_cache.get(id(table), {}) if table is not None else {}
 
-                collected.append({
-                    "recrutPblntSn": nid,
-                    "recrutPbancTtl": title,
-                    "instNm": inst,
-                    "workRgnNmLst": rgn or "서울",
-                    "recrutSeNm": rec_se,
-                    "hireTypeNmLst": hire_type,
-                    "ncsCdNmLst": ncs,
-                    "pbancBgngYmd": dates[0] if len(dates) >= 1 else "",
-                    "pbancEndYmd": dates[-1] if len(dates) >= 2 else (dates[0] if dates else ""),
-                    "srcUrl": detail_url,
-                    "_web_body": body_text,
-                    "_web_files": files,
-                })
-        except Exception as e:
-            print(f"웹 수집 {page}페이지 오류: {e}")
+        link_title = clean_text_without_badges(a)
+        attr_title = collapse_ws(a.get("title") or "")
+        list_title = link_title
+        if (not list_title or list_title.lower() in BAD_TITLE_WORDS) and attr_title:
+            list_title = attr_title
+        if list_title.lower() in BAD_TITLE_WORDS:
+            list_title = ""
+
+        list_inst = ""
+        list_rgn = ""
+        list_hire = ""
+        list_rec = ""
+        list_ncs = ""
+        list_reg = ""
+        list_end = ""
+        list_state = ""
+
+        if tr:
+            tds = tr.find_all("td", recursive=False)
+            def cell(key: str) -> str:
+                idx = hmap.get(key)
+                if idx is not None and idx < len(tds):
+                    return collapse_ws(tds[idx].get_text(" ", strip=True))
+                return ""
+
+            list_inst = cell("inst")
+            if "title" in hmap and hmap["title"] < len(tds) and not list_title:
+                list_title = clean_text_without_badges(tds[hmap["title"]])
+            list_rgn = cell("rgn")
+            list_hire = cell("hire")
+            list_rec = cell("rec")
+            list_ncs = cell("ncs")
+            list_reg = format_date(cell("reg")) or ""
+
+            end_raw = cell("end")
+            if end_raw:
+                _, parsed_end = parse_period_or_deadline(end_raw, is_deadline_only=True)
+                list_end = parsed_end
+            period_raw = cell("period")
+            if period_raw:
+                p_start, p_end = parse_period_or_deadline(period_raw, is_deadline_only=False)
+                if not list_reg and p_start:
+                    list_reg = p_start
+                if not list_end and p_end:
+                    list_end = p_end
+
+            list_state = cell("state")
+
+            # 헤더 매핑에 기관명이 없을 경우 클래스명으로 보조 탐색
+            if not list_inst:
+                inst_el = tr.find(class_=re.compile(r"inst|comp|org|agency", re.I))
+                if inst_el:
+                    cand = collapse_ws(inst_el.get_text(" ", strip=True))
+                    if is_valid_inst(cand):
+                        list_inst = cand
+
+            # 마감일 열을 못 찾은 경우 행 전체에서 '~ 날짜' 또는 마감일 셀 보조 탐색
+            if not list_end:
+                tr_text = collapse_ws(tr.get_text(" ", strip=True))
+                m_rng = re.search(r"[~～]\s*'?(?:20)?[2-3]\d\s*[./-]\s*\d{1,2}\s*[./-]\s*\d{1,2}", tr_text)
+                if m_rng:
+                    _, list_end = parse_period_or_deadline(m_rng.group(0), is_deadline_only=True)
+
+            if not list_state:
+                for td in tds:
+                    txt = collapse_ws(td.get_text(" ", strip=True))
+                    if is_closed_state(txt):
+                        list_state = txt
+                        break
+        else:
+            # 카드형/리스트형(li) 레이아웃 대비
+            li = a.find_parent("li")
+            if li:
+                inst_el = li.find(class_=re.compile(r"inst|comp|org|agency|name", re.I))
+                if inst_el:
+                    cand = collapse_ws(inst_el.get_text(" ", strip=True))
+                    if is_valid_inst(cand):
+                        list_inst = cand
+                li_text = collapse_ws(li.get_text(" ", strip=True))
+                if is_closed_state(li_text):
+                    list_state = "마감"
+
+        seen_on_page.add(nid)
+        rows.append({
+            "nid": nid,
+            "list_title": list_title,
+            "list_inst": list_inst,
+            "list_rgn": list_rgn,
+            "list_hire": list_hire,
+            "list_rec": list_rec,
+            "list_ncs": list_ncs,
+            "list_reg": list_reg,
+            "list_end": list_end,
+            "list_closed": is_closed_state(list_state),
+        })
+    return rows
+
+
+def is_valid_inst(text: str) -> bool:
+    t = collapse_ws(text)
+    if not t or len(t) < 2 or len(t) > 50:
+        return False
+    if norm_key(t) in BAD_INST_WORDS or t in BAD_INST_WORDS:
+        return False
+    if re.fullmatch(r"[\d.\-/~: ]+", t):
+        return False
+    return True
+
+
+def is_valid_title(text: str, inst: str = "") -> bool:
+    t = collapse_ws(text)
+    if not t or len(t) < 3:
+        return False
+    if t.lower() in BAD_TITLE_WORDS or norm_key(t) in BAD_TITLE_WORDS:
+        return False
+    if inst and t == inst:
+        return False
+    if t.startswith("잡알리오 공고 "):
+        return False
+    return True
+
+
+def extract_detail_meta(soup: BeautifulSoup) -> dict[str, str]:
+    """상세 페이지의 table(th/td), dl(dt/dd), li(label/value) 정보를 정규화된 키로 모두 수집"""
+    meta = {}
+
+    def put(raw_k: str, raw_v: str):
+        k = norm_key(raw_k)
+        v = collapse_ws(raw_v)
+        if k and v and len(k) <= 20 and k not in meta:
+            meta[k] = v
+
+    for tr in soup.find_all("tr"):
+        cells = tr.find_all(["th", "td"], recursive=False)
+        if not cells:
+            continue
+        pending_k = None
+        for c in cells:
+            if c.name == "th":
+                pending_k = c.get_text(" ", strip=True)
+            elif c.name == "td" and pending_k:
+                put(pending_k, c.get_text(" ", strip=True))
+                pending_k = None
+
+    for dl in soup.find_all("dl"):
+        items = dl.find_all(["dt", "dd"], recursive=False)
+        pending_k = None
+        for el in items:
+            if el.name == "dt":
+                pending_k = el.get_text(" ", strip=True)
+            elif el.name == "dd" and pending_k:
+                put(pending_k, el.get_text(" ", strip=True))
+                pending_k = None
+
+    for li in soup.find_all("li"):
+        label = li.find(["strong", "span", "em"], class_=re.compile(r"tit|label|key|dt", re.I), recursive=False)
+        if label:
+            k = label.get_text(" ", strip=True)
+            full_v = li.get_text(" ", strip=True)
+            v = full_v[len(k):].strip(" :：") if full_v.startswith(k) else ""
+            if v:
+                put(k, v)
+
+    return meta
+
+
+def pick_meta(meta: dict[str, str], exact_keys: tuple[str, ...]) -> str:
+    for k in exact_keys:
+        if k in meta and meta[k]:
+            return meta[k]
+    return ""
+
+
+def extract_inst_name(soup: BeautifulSoup, meta: dict[str, str], list_inst: str, body_text: str) -> str:
+    # 1) 상세 테이블 메타(기관명)
+    meta_inst = pick_meta(meta, ("기관명", "채용기관명", "채용기관", "소속기관", "담당기관", "공고기관", "기관", "기업명"))
+    if is_valid_inst(meta_inst):
+        return meta_inst
+
+    # 2) 목록 페이지의 기관명 열
+    if is_valid_inst(list_inst):
+        return list_inst
+
+    # 3) 상세 페이지 상단 헤더 셀렉터
+    selectors = [
+        ".topInfo .name", ".topInfo .comp", ".topInfo .inst",
+        ".view_top .name", ".view-top .name", ".detail_top .name",
+        "[class*='instNm']", "[class*='inst_nm']", "[class*='instName']",
+        "[class*='company']", "[class*='orgNm']", "[class*='org_name']",
+        ".titleH + p", ".titleBox .name", ".tit_area .name",
+    ]
+    for sel in selectors:
+        for el in soup.select(sel):
+            cand = clean_text_without_badges(el)
+            if is_valid_inst(cand):
+                return cand
+
+    # 4) HTML <title> ("공고명 | 기관명 | 잡알리오" 등)
+    if soup.title and soup.title.string:
+        parts = [collapse_ws(p) for p in re.split(r"[|｜\-–]", soup.title.string) if collapse_ws(p)]
+        for p in parts:
+            if is_valid_inst(p) and "채용" not in p and "공고" not in p and len(p) <= 30:
+                return p
+
+    # 5) 본문 정규식
+    m = re.search(r"(?:기관명|채용기관|소속기관)\s*[:：]\s*([^\n\r|]{2,40})", body_text)
+    if m:
+        cand = collapse_ws(m.group(1))
+        if is_valid_inst(cand):
+            return cand
+
+    return ""
+
+
+def extract_exact_title(soup: BeautifulSoup, meta: dict[str, str], list_title: str, inst: str, nid: str) -> str:
+    # 1) 상세 테이블의 공식 공고명
+    meta_title = pick_meta(meta, ("공고명", "채용제목", "채용공고명", "모집제목", "제목"))
+    if is_valid_title(meta_title, inst):
+        return meta_title
+
+    # 2) 상세 페이지 메인 제목 영역 (뱃지만 제거하고 원문 그대로)
+    selectors = [
+        ".topInfo p.titleH", "p.titleH", ".topInfo h2", ".topInfo h3",
+        ".view_title", ".view-title", ".board_view_tit",
+        ".detail_tit", ".detail-title", ".recruit_tit",
+        ".titleBox h2", ".titleBox h3", ".tit_area h2", ".tit_area h3",
+        "#content h3", ".contents h3", "#content h2", ".contents h2",
+    ]
+    detail_title = ""
+    for sel in selectors:
+        for el in soup.select(sel):
+            cand = clean_text_without_badges(el)
+            if is_valid_title(cand, inst):
+                detail_title = cand
+                break
+        if detail_title:
             break
 
-    print(f"잡알리오 웹에서 수집된 공고 수: {len(collected)}건")
-    return collected
+    list_ok = is_valid_title(list_title, inst)
+    list_truncated = list_ok and (list_title.endswith("...") or list_title.endswith("…"))
+
+    if detail_title and (not list_ok or list_truncated or (len(detail_title) >= len(list_title) and list_title[:6] in detail_title)):
+        return detail_title
+    if list_ok:
+        return list_title
+    if detail_title:
+        return detail_title
+    return f"잡알리오 공고 {nid}"
 
 
-def normalize_url(url: str) -> str:
-    if not url:
+def extract_dates_combined(meta: dict[str, str], list_reg: str, list_end: str, body_text: str) -> tuple[str, str]:
+    reg_date = ""
+    end_date = ""
+
+    # 1) 명시적 마감일 열
+    dl_raw = pick_meta(meta, ("접수마감일", "마감일", "접수마감", "원서마감", "원서접수마감일", "서류마감일", "공고마감일", "종료일"))
+    if dl_raw:
+        _, end_date = parse_period_or_deadline(dl_raw, is_deadline_only=True)
+
+    # 2) 접수기간 / 모집기간 / 공고기간 열
+    pr_raw = pick_meta(meta, ("접수기간", "원서접수기간", "원서접수", "모집기간", "공고기간", "채용기간", "지원기간", "신청기간", "서류접수기간", "기간"))
+    if pr_raw:
+        p_start, p_end = parse_period_or_deadline(pr_raw, is_deadline_only=False)
+        if not reg_date and p_start:
+            reg_date = p_start
+        if not end_date and p_end:
+            end_date = p_end
+
+    # 3) 명시적 등록일 열
+    rg_raw = pick_meta(meta, ("등록일", "공고일", "게시일", "작성일", "공고등록일", "접수시작일", "시작일"))
+    if rg_raw and not reg_date:
+        reg_date = format_date(rg_raw) or ""
+
+    # 4) 목록 페이지의 날짜로 빈 값 보완
+    if not reg_date and list_reg:
+        reg_date = list_reg
+    if not end_date and list_end:
+        end_date = list_end
+
+    # 5) 본문 텍스트 키워드 주변 탐색
+    if not end_date:
+        for kw_pat in (
+            r"(?:접수\s*마감일?|원서\s*마감|서류\s*마감일?|마감\s*일|공고\s*마감)\s*[:：]?\s*([^\n]{0,60})",
+        ):
+            m = re.search(kw_pat, body_text)
+            if m:
+                _, e = parse_period_or_deadline(m.group(1), is_deadline_only=True)
+                if e:
+                    end_date = e
+                    break
+
+    if not end_date or not reg_date:
+        for m in re.finditer(r"(?:접수\s*기간|원서\s*접수|모집\s*기간|공고\s*기간|채용\s*기간|지원\s*기간)\s*[:：]?\s*([^\n]{0,90})", body_text):
+            s, e = parse_period_or_deadline(m.group(1), is_deadline_only=False)
+            if not reg_date and s:
+                reg_date = s
+            if not end_date and e:
+                end_date = e
+            if end_date:
+                break
+
+    # 6) 본문 상단 3000자 안의 "날짜 ~ 날짜" 범위 패턴 최종 보조 탐색
+    if not end_date:
+        head = body_text[:3000]
+        m = re.search(
+            r"20[2-3]\d\s*(?:년|[./-])\s*\d{1,2}\s*(?:월|[./-])\s*\d{1,2}(?:\s*일)?[^\n~～]{0,20}[~～][^\n]{0,35}",
+            head,
+        )
+        if m:
+            s, e = parse_period_or_deadline(m.group(0), is_deadline_only=False)
+            if not reg_date and s:
+                reg_date = s
+            if e:
+                end_date = e
+
+    return reg_date, end_date
+
+
+def extract_attachment_links(soup: BeautifulSoup, detail_url: str) -> list[dict]:
+    files = []
+    seen_urls = set()
+    for a in soup.find_all("a"):
+        href = a.get("href") or ""
+        onclick = a.get("onclick") or ""
+        fname = collapse_ws(a.get_text(" ", strip=True))
+        lower_f = fname.lower()
+
+        if any(w in fname for w in SKIP_FILE_WORDS):
+            continue
+
+        full_url = ""
+        if href and not href.lower().startswith("javascript:"):
+            if any(ext in lower_f for ext in (".pdf", ".hwp", ".hwpx")) or any(k in href.lower() for k in ("filedown", "download", "fileno=")):
+                full_url = urljoin(detail_url, href)
+        if not full_url and onclick:
+            m_no = re.search(r"(?:fileNo|fileDown|fnFileDown|download)\D{0,10}(\d{4,10})", onclick, re.I)
+            if m_no:
+                full_url = f"https://www.alio.go.kr/download/download.json?fileNo={m_no.group(1)}"
+
+        if not full_url or full_url in seen_urls:
+            continue
+
+        is_zip = lower_f.endswith(".zip") or ".zip" in lower_f
+        if is_zip and not any(w in fname for w in KEEP_ZIP_WORDS):
+            continue
+
+        seen_urls.add(full_url)
+        files.append({"atchFileUrl": full_url, "atchFileNm": fname or "첨부파일", "atchType": "A"})
+    return files
+
+
+def extract_text_from_bytes(file_bytes: bytes, filename: str) -> str:
+    """확장자 및 파일 매직 바이트 기반으로 PDF / HWPX / HWP / ZIP(내부 공고문) 텍스트 추출"""
+    if not file_bytes:
         return ""
-    url = str(url).strip()
-    if url.startswith("/"):
-        return f"{BASE_DOMAIN}{url}"
-    return url
+    lower_name = (filename or "").lower()
 
-
-def format_date(raw_date: str):
-    if not raw_date:
-        return None
-    digits = "".join(ch for ch in str(raw_date) if ch.isdigit())
-    if len(digits) >= 8:
-        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
-    return None
-
-
-def to_multi_select(raw_str: str) -> list:
-    if not raw_str:
-        return []
-    parts = re.split(r"[,/]", str(raw_str))
-    return [{"name": part.strip()[:90]} for part in parts if part.strip()]
-
-
-def is_database_empty() -> bool:
-    """노션 DB에 실제 공고('공고 ID'가 있는 행)가 1건도 없는지 확인"""
-    res = query_notion_db({
-        "filter": {"property": "공고 ID", "rich_text": {"is_not_empty": True}},
-        "page_size": 1,
-    })
-    return len(res.get("results", [])) == 0
-
-
-def is_already_in_notion(notice_id: str) -> bool:
-    res = query_notion_db({
-        "filter": {"property": "공고 ID", "rich_text": {"equals": str(notice_id)}}
-    })
-    return len(res.get("results", [])) > 0
-
-
-def extract_text_from_file(file_url: str, filename: str) -> str:
-    file_url = normalize_url(file_url)
-    if not file_url:
-        return ""
-    try:
-        resp = requests.get(file_url, headers=ALIO_WEB_HEADERS, timeout=25)
-        resp.raise_for_status()
-        file_bytes = resp.content
-        lower_name = filename.lower()
-
-        if lower_name.endswith(".pdf"):
+    # 1) PDF
+    if file_bytes[:4] == b"%PDF" or lower_name.endswith(".pdf"):
+        try:
             reader = PdfReader(io.BytesIO(file_bytes))
             return "\n".join(page.extract_text() or "" for page in reader.pages)
+        except Exception as e:
+            print(f"PDF 파싱 실패 ({filename}): {e}")
+            return ""
 
-        if lower_name.endswith(".hwpx"):
-            texts = []
+    # 2) HWPX 또는 ZIP (PK 시그니처)
+    if file_bytes[:2] == b"PK" or lower_name.endswith(".hwpx") or lower_name.endswith(".zip"):
+        try:
             with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
-                for name in sorted(zf.namelist()):
-                    if name.startswith("Contents/section") and name.endswith(".xml"):
+                names = sorted(zf.namelist())
+                hwpx_sections = [n for n in names if n.startswith("Contents/section") and n.endswith(".xml")]
+                if hwpx_sections:
+                    texts = []
+                    for name in hwpx_sections:
                         root = ET.fromstring(zf.read(name))
                         texts.append(" ".join(root.itertext()))
-            return "\n".join(texts)
+                    return "\n".join(texts)
 
-        if lower_name.endswith(".hwp"):
+                # 일반 ZIP 압축파일인 경우 내부 공고문/직무기술서 추출
+                inner_texts = []
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    try:
+                        inner_name = info.filename.encode("cp437").decode("cp949")
+                    except Exception:
+                        inner_name = info.filename
+                    if any(w in inner_name for w in SKIP_FILE_WORDS):
+                        continue
+                    if any(inner_name.lower().endswith(ext) for ext in (".pdf", ".hwpx", ".hwp")):
+                        inner_bytes = zf.read(info)
+                        extracted = extract_text_from_bytes(inner_bytes, inner_name)
+                        if extracted:
+                            inner_texts.append(f"[압축 내부: {inner_name}]\n{extracted[:10000]}")
+                return "\n\n".join(inner_texts)
+        except Exception as e:
+            print(f"ZIP/HWPX 파싱 실패 ({filename}): {e}")
+            return ""
+
+    # 3) 구형 HWP (OLE2 시그니처)
+    if file_bytes[:4] == b"\xd0\xcf\x11\xe0" or lower_name.endswith(".hwp"):
+        try:
             with tempfile.TemporaryDirectory() as tmpdir:
                 hwp_path = os.path.join(tmpdir, "input.hwp")
                 with open(hwp_path, "wb") as f:
                     f.write(file_bytes)
                 subprocess.run(
                     ["libreoffice", "--headless", "--convert-to", "pdf", hwp_path, "--outdir", tmpdir],
-                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
                 )
                 pdf_path = os.path.join(tmpdir, "input.pdf")
                 if os.path.exists(pdf_path):
                     reader = PdfReader(pdf_path)
                     return "\n".join(page.extract_text() or "" for page in reader.pages)
-    except Exception as e:
-        print(f"첨부파일 파싱 건너뜀 ({filename}): {e}")
+        except Exception as e:
+            print(f"HWP 변환 건너뜀 ({filename}): {e}")
+            return ""
     return ""
 
 
-def extract_text_from_url(url: str) -> str:
-    url = normalize_url(url)
-    if not url or not url.startswith("http"):
+def extract_text_from_file(session: requests.Session, file_url: str, filename: str, referer_url: str) -> str:
+    if not file_url:
         return ""
     try:
-        resp = requests.get(url, timeout=15, headers=ALIO_WEB_HEADERS)
-        soup = BeautifulSoup(resp.text, "html.parser")
-        for tag in soup(["script", "style", "nav", "footer", "header"]):
-            tag.decompose()
-        return soup.get_text(separator="\n", strip=True)[:6000]
-    except Exception:
+        headers = {**ALIO_WEB_HEADERS, "Referer": referer_url}
+        resp = session.get(file_url, headers=headers, timeout=25)
+        resp.raise_for_status()
+        # Content-Disposition 헤더에서 실제 파일명 보완
+        cd = resp.headers.get("Content-Disposition", "")
+        if cd:
+            m_fn = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", cd, re.I)
+            if m_fn:
+                real_name = unquote(m_fn.group(1).strip())
+                if any(w in real_name for w in SKIP_FILE_WORDS):
+                    return ""
+                filename = real_name
+        return extract_text_from_bytes(resp.content, filename)
+    except Exception as e:
+        print(f"첨부파일 다운로드 건너뜀 ({filename}): {e}")
         return ""
 
 
-def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -> dict:
-    """503/429 서버 혼잡 시 대기 후 다른 무료 Gemini 모델로 자동 우회"""
+def is_region_obviously_excluded(rgn_text: str) -> bool:
+    """목록 단계에서 명백한 지방 전용 공고만 걸러냄 (빈값/전국/수도권/본사 등은 무조건 통과)"""
+    t = collapse_ws(rgn_text)
+    if not t:
+        return False
+    return not any(k in t for k in SEOUL_ALLOWED_KEYWORDS)
+
+
+def is_career_only_obviously_excluded(rec_text: str, title: str) -> bool:
+    """목록 단계에서 명백한 순수 경력직 전용 공고만 걸러냄 (공개채용·일반·공채·인턴 등은 무조건 통과)"""
+    r = collapse_ws(rec_text)
+    t = collapse_ws(title)
+    if not r or "경력" not in r:
+        return False
+    if any(k in r for k in ("신입", "무관", "인턴", "제한없음", "R2010", "R2030")):
+        return False
+    if any(k in t for k in ("신입", "공채", "공개채용", "인턴", "무관")):
+        return False
+    return True
+
+
+def scrape_job_alio_web(initial_run: bool, today_iso: str, daily_cutoff: str) -> tuple[list, requests.Session]:
+    """잡알리오 공식 웹(job.alio.go.kr)에서 필터 누락 없이 진행 중 전체 공고를 수집"""
+    print("잡알리오 공식 웹(job.alio.go.kr) 전체 수집 모드로 전환합니다.")
+    session = requests.Session()
+    session.headers.update(ALIO_WEB_HEADERS)
+
+    # 초기 쿠키 확보
+    try:
+        session.get(f"{JOB_ALIO_WEB}/recruit.do", timeout=15)
+    except Exception:
+        pass
+
+    seen_ids = set()
+    collected_list_rows = []
+    max_pages = 150  # 초기 실행 시 페이지 수 제한 없이 끝까지 수집 (최대 약 1,500건 안전 상한)
+    consecutive_closed_pages = 0
+
+    for page in range(1, max_pages + 1):
+        try:
+            # 지역·채용구분 서버 파라미터를 걸지 않아 다지역/통합/공개채용 누락을 원천 차단
+            form_data = {"pageNo": str(page), "ing": "2"}
+            resp = session.post(f"{JOB_ALIO_WEB}/recruit.do", data=form_data, timeout=20)
+            if resp.status_code != 200:
+                resp = session.get(f"{JOB_ALIO_WEB}/recruit.do", params=form_data, timeout=20)
+
+            page_rows = parse_list_page(fix_encoding(resp))
+            new_rows = [r for r in page_rows if r["nid"] not in seen_ids]
+            if not new_rows:
+                print(f"목록 수집 종료: {page}페이지에서 추가 신규 ID 없음")
+                break
+
+            closed_on_page = 0
+            old_on_page = 0
+            for r in new_rows:
+                seen_ids.add(r["nid"])
+                is_exp = r["list_closed"] or (bool(r["list_end"]) and r["list_end"] < today_iso)
+                if is_exp:
+                    closed_on_page += 1
+                    continue
+                if not initial_run and r["list_reg"] and r["list_reg"] < daily_cutoff:
+                    old_on_page += 1
+                collected_list_rows.append(r)
+
+            if page % 10 == 0 or page <= 3:
+                print(f"목록 {page}페이지 확인 완료 (누적 진행중 ID: {len(collected_list_rows)}건)")
+
+            # 전 페이지가 마감 공고로 2페이지 연속 채워지면 중단
+            if closed_on_page == len(new_rows):
+                consecutive_closed_pages += 1
+                if consecutive_closed_pages >= 2:
+                    break
+            else:
+                consecutive_closed_pages = 0
+
+            # 일일 실행 모드에서만 최소 3페이지 확인 후 전체가 최근 3일 이전일 때 조기 종료
+            if not initial_run and page >= 3 and (old_on_page + closed_on_page) == len(new_rows):
+                break
+
+            time.sleep(0.1)
+        except Exception as e:
+            print(f"웹 목록 {page}페이지 오류: {e}")
+            break
+
+    print(f"목록 단계 확보된 미마감 전체 공고 수: {len(collected_list_rows)}건 (중복 제거 전후 ID 기준 {len(seen_ids)}건 탐색)")
+
+    # 상세 페이지 수집 (명백한 타지역 전용·순수 경력 전용만 1차 제외)
+    items = []
+    skipped_rgn = 0
+    skipped_career = 0
+    for row in collected_list_rows:
+        if is_region_obviously_excluded(row["list_rgn"]):
+            skipped_rgn += 1
+            continue
+        if is_career_only_obviously_excluded(row["list_rec"], row["list_title"]):
+            skipped_career += 1
+            continue
+
+        nid = row["nid"]
+        detail_url = f"{JOB_ALIO_WEB}/recruitview.do?idx={nid}"
+        try:
+            d_resp = session.get(detail_url, headers={**ALIO_WEB_HEADERS, "Referer": f"{JOB_ALIO_WEB}/recruit.do"}, timeout=20)
+            soup = BeautifulSoup(fix_encoding(d_resp), "html.parser")
+            meta = extract_detail_meta(soup)
+            files = extract_attachment_links(soup, detail_url)
+
+            body_soup = BeautifulSoup(str(soup), "html.parser")
+            for tag in body_soup(["script", "style", "nav", "footer", "header"]):
+                tag.decompose()
+            body_text = body_soup.get_text(separator="\n", strip=True)[:10000]
+
+            inst = extract_inst_name(soup, meta, row["list_inst"], body_text)
+            title = extract_exact_title(soup, meta, row["list_title"], inst, nid)
+            reg_date, end_date = extract_dates_combined(meta, row["list_reg"], row["list_end"], body_text)
+
+            rgn = pick_meta(meta, ("근무지", "근무지역", "지역")) or row["list_rgn"]
+            rec_se = pick_meta(meta, ("채용구분", "경력구분", "경력")) or row["list_rec"] or "신입"
+            hire_type = pick_meta(meta, ("고용형태", "채용형태")) or row["list_hire"]
+            ncs = pick_meta(meta, ("채용분야", "NCS분류", "NCS직무", "직무분야")) or row["list_ncs"]
+            nope_raw = pick_meta(meta, ("채용인원", "모집인원", "선발인원", "모집수", "인원"))
+            m_nope = re.search(r"(\d+)", nope_raw)
+            nope = int(m_nope.group(1)) if m_nope else 0
+
+            items.append({
+                "recrutPblntSn": nid,
+                "recrutPbancTtl": title,
+                "instNm": inst,
+                "workRgnNmLst": rgn,
+                "recrutSeNm": rec_se,
+                "hireTypeNmLst": hire_type,
+                "ncsCdNmLst": ncs,
+                "recrutNope": nope,
+                "pbancBgngYmd": reg_date,
+                "pbancEndYmd": end_date,
+                "srcUrl": detail_url,
+                "_web_body": body_text,
+                "_web_files": files,
+                "_meta_summary": json.dumps(meta, ensure_ascii=False)[:1500],
+            })
+            time.sleep(0.05)
+        except Exception as e:
+            print(f"상세 페이지 수집 실패 ({nid}): {e}")
+            # 상세 페이지 일시 오류 시 목록 정보만으로도 누락 방지
+            items.append({
+                "recrutPblntSn": nid,
+                "recrutPbancTtl": row["list_title"] or f"잡알리오 공고 {nid}",
+                "instNm": row["list_inst"],
+                "workRgnNmLst": row["list_rgn"],
+                "recrutSeNm": row["list_rec"] or "신입",
+                "hireTypeNmLst": row["list_hire"],
+                "ncsCdNmLst": row["list_ncs"],
+                "recrutNope": 0,
+                "pbancBgngYmd": row["list_reg"],
+                "pbancEndYmd": row["list_end"],
+                "srcUrl": detail_url,
+                "_web_body": "",
+                "_web_files": [],
+                "_meta_summary": "",
+            })
+
+    print(f"상세 수집 완료: {len(items)}건 (1차 타지역 제외: {skipped_rgn}건, 1차 순수경력 제외: {skipped_career}건)")
+    return items, session
+
+
+# ==========================================
+# 6. Gemini 분석 & 노션 업로드
+# ==========================================
+def parse_gemini_json(raw_text: str) -> dict:
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
+
+
+def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str, has_attachment: bool) -> dict:
+    att_note = (
+        "첨부파일 본문이 정상 추출되어 아래에 포함됨."
+        if has_attachment
+        else "첨부파일 본문이 추출되지 않았음. 본문에 '붙임 참조'·'공고문 참조'만 적힌 공개채용/일반직 공고라면 '부적합'으로 버리지 말고 '부분적합'으로 판정하라."
+    )
     prompt = f"""
 너는 공공기관 채용공고 분석 전문가야. 아래 채용공고 내용과 지원자 조건을 대조해 JSON 형식으로만 답해.
 
 [지원자 조건]
 {MY_CRITERIA}
 
+[첨부파일 상태]
+{att_note}
+
 [공고 기본정보]
-- 기관명: {inst}
+- 기관명: {inst or "(미확인 - 본문에서 찾아 기입)"}
 - 공고명: {title}
 - 고용형태: {hire_type}
 
 [공고 상세 및 첨부파일 본문]
-{full_text[:25000]}
+{full_text[:28000]}
 
 [출력 JSON 스키마]
 {{
   "judgment": "적합" 또는 "부분적합" 또는 "부적합",
   "reason": "판정 사유 요약 (1~2문장, 청년인턴일 경우 맨 앞에 '[청년인턴] ' 표기)",
-  "summary": "1. 고용형태 및 채용직렬(세부 분야)\\n2. 모집인원 및 근무지\\n3. 지원자격 및 우대사항\\n4. 전형절차 및 주요일정 순서로 깔끔하게 정리한 요약문"
+  "summary": "1. 고용형태 및 채용직렬(세부 분야)\\n2. 모집인원 및 근무지\\n3. 지원자격 및 우대사항\\n4. 전형절차 및 주요일정 순서로 깔끔하게 정리한 요약문",
+  "inst_name": "본문에서 확인한 정확한 기관명 (모를 경우 빈 문자열)",
+  "reg_date": "본문에서 확인한 등록일/접수시작일 YYYY-MM-DD (모를 경우 빈 문자열)",
+  "end_date": "본문에서 확인한 접수마감일 YYYY-MM-DD (모를 경우 빈 문자열)"
 }}
 """
     total_attempts = 6
@@ -407,8 +1083,8 @@ def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -
                 contents=prompt,
                 config=types.GenerateContentConfig(response_mime_type="application/json"),
             )
-            time.sleep(3.5)  # 무료 티어 분당 호출 제한 보호
-            return json.loads(response.text)
+            time.sleep(2.5)
+            return parse_gemini_json(response.text)
         except Exception as e:
             err_msg = str(e)
             if "404" in err_msg:
@@ -416,52 +1092,56 @@ def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str) -
                 continue
             if any(code in err_msg for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "overloaded")):
                 wait_sec = min(10 * (attempt + 1), 35)
-                print(f"AI 서버 일시 혼잡({model_name}) -> {wait_sec}초 대기 후 다른 모델로 재시도 ({attempt + 1}/{total_attempts})...")
+                print(f"AI 서버 일시 혼잡({model_name}) -> {wait_sec}초 대기 후 재시도 ({attempt + 1}/{total_attempts})...")
                 time.sleep(wait_sec)
             else:
-                print(f"AI 분석 예외 발생({model_name}): {err_msg[:200]}")
-                time.sleep(5)
+                print(f"AI 분석 예외({model_name}): {err_msg[:200]}")
+                time.sleep(4)
 
-    # 모든 재시도 후에도 서버 혼잡 시 전체 중단 대신 보류 처리
     return {
         "judgment": "부분적합",
-        "reason": "[AI 서버 혼잡 보류] 제미나이 무료 서버 일시 과부하(503)로 자동 판별을 건너뛰어 직접 확인이 필요합니다.",
+        "reason": "[AI 서버 혼잡 보류] 제미나이 무료 서버 일시 과부하로 자동 판별을 건너뛰어 직접 확인이 필요합니다.",
         "summary": "AI 서버 일시 응답 지연으로 본문 요약을 생성하지 못했습니다. 상단 공고 URL을 눌러 원문을 확인해 주세요.",
+        "inst_name": "",
+        "reg_date": "",
+        "end_date": "",
     }
 
 
-def upload_to_notion(item: dict, detail: dict, ai_result: dict, final_url: str):
+def upload_to_notion(item: dict, detail: dict, ai_result: dict, final_url: str, inst: str, reg_date: str, end_date: str):
     notice_id = str(item.get("recrutPblntSn") or "")
     judgment = ai_result.get("judgment") or "부분적합"
     if judgment not in ("적합", "부분적합", "부적합"):
         judgment = "부분적합"
 
-    raw_title = item.get("recrutPbancTtl") or "제목 없음"
+    # 공고명: [] 말머리만 붙이고 뒷부분은 공고에 적힌 원문 그대로 유지
+    raw_title = collapse_ws(item.get("recrutPbancTtl") or f"잡알리오 공고 {notice_id}")
     display_title = f"[부분적합] {raw_title}" if judgment == "부분적합" else raw_title
     icon_emoji = "✅" if judgment == "적합" else "🔶"
 
-    recrut_se = (item.get("recrutSeNm") or detail.get("recrutSeNm") or "신입").split(",")[0].strip()
-    nope = item.get("recrutNope") if item.get("recrutNope") is not None else detail.get("recrutNope", 0)
+    recrut_se_raw = (item.get("recrutSeNm") or detail.get("recrutSeNm") or "신입").split(",")[0]
+    recrut_se = collapse_ws(recrut_se_raw)[:80] or "신입"
+    nope_val = item.get("recrutNope") if item.get("recrutNope") is not None else detail.get("recrutNope", 0)
+    nope_int = int(nope_val) if str(nope_val).isdigit() else 0
 
     properties = {
-        "공고명": {"title": [{"text": {"content": display_title[:200]}}]},
+        "공고명": {"title": [{"text": {"content": display_title[:500]}}]},
         "적합판정": {"select": {"name": judgment}},
         "지원상태": {"select": {"name": "검토전"}},
-        "기관명": {"rich_text": [{"text": {"content": (item.get("instNm") or "")[:200]}}]},
-        "채용구분": {"select": {"name": recrut_se[:90]}},
+        "기관명": {"rich_text": [{"text": {"content": (inst or "")[:200]}}]},
+        "채용구분": {"select": {"name": recrut_se}},
         "고용형태": {"multi_select": to_multi_select(item.get("hireTypeNmLst") or detail.get("hireTypeNmLst"))},
         "근무지": {"multi_select": to_multi_select(item.get("workRgnNmLst") or detail.get("workRgnNmLst"))},
         "NCS 직무": {"multi_select": to_multi_select(item.get("ncsCdNmLst") or detail.get("ncsCdNmLst"))},
-        "모집인원": {"number": int(nope) if str(nope).isdigit() else 0},
-        "공고 URL": {"url": final_url},
+        "모집인원": {"number": nope_int},
         "공고 ID": {"rich_text": [{"text": {"content": notice_id}}]},
     }
 
-    reg_date = format_date(item.get("pbancBgngYmd") or detail.get("pbancBgngYmd"))
-    end_date = format_date(item.get("pbancEndYmd") or detail.get("pbancEndYmd"))
-    if reg_date:
+    if final_url and final_url.startswith("http"):
+        properties["공고 URL"] = {"url": final_url}
+    if reg_date and is_valid_date_str(reg_date):
         properties["등록일"] = {"date": {"start": reg_date}}
-    if end_date:
+    if end_date and is_valid_date_str(end_date):
         properties["접수마감일"] = {"date": {"start": end_date}}
 
     create_notion_page({
@@ -485,6 +1165,7 @@ def upload_to_notion(item: dict, detail: dict, ai_result: dict, final_url: str):
             },
         ],
     })
+    time.sleep(0.4)
 
 
 def upload_notice_alert_to_notion(checked_count: int, raw_total: int, api_diag: str):
@@ -498,7 +1179,7 @@ def upload_notice_alert_to_notion(checked_count: int, raw_total: int, api_diag: 
         emoji = "⚠️"
     else:
         title = f"📭 [{today_label}] 조건에 맞는 신규 공고 없음"
-        detail_msg = f"{today_iso} 자동 점검 완료: 새로 확인된 서울+신입 공고 {checked_count}건 중 지원 조건에 맞는 공고가 없었습니다."
+        detail_msg = f"{today_iso} 자동 점검 완료: 새로 확인된 공고 {checked_count}건 중 지원 조건에 맞는 공고가 없었습니다."
         emoji = "🔔"
 
     create_notion_page({
@@ -524,101 +1205,96 @@ def upload_notice_alert_to_notion(checked_count: int, raw_total: int, api_diag: 
 
 
 # ==========================================
-# 3. 메인 실행 로직
+# 7. 메인 실행 로직
 # ==========================================
 def main():
     now_kst = datetime.now(KST)
     today_iso = now_kst.strftime("%Y-%m-%d")
     daily_cutoff = (now_kst - timedelta(days=3)).strftime("%Y-%m-%d")
-    initial_cutoff = (now_kst - timedelta(days=90)).strftime("%Y-%m-%d")
 
-    initial_run = is_database_empty()
+    existing_ids = preload_existing_ids()
+    initial_run = len(existing_ids) == 0
     if initial_run:
-        print("초기 실행 감지: 마감되지 않은 전체 진행 중 공고를 수집합니다.")
-        max_pages = 12
+        print("초기 실행 감지: 마감되지 않은 잡알리오 전체 진행 중 공고를 수집합니다.")
     else:
-        print("일일 실행 모드: 최근 3일 이내 등록된 신규 공고를 확인합니다.")
-        max_pages = 3
+        print(f"일일 실행 모드 (기존 DB 공고 {len(existing_ids)}건): 최근 3일 이내 신규 공고를 확인합니다.")
 
-    # 1차: 오픈 API로 목록 조회
+    # 1차: 오픈 API 빠르게 1회 시도 (타임아웃 시 즉시 웹 수집 전환)
     all_items = []
     api_diag = ""
-    for page in range(1, max_pages + 1):
-        payload = {
-            "pageNo": page,
-            "numOfRows": 100,
-            "ongoingYn": "Y",
-            "pbancBgngYmd": initial_cutoff.replace("-", "") if initial_run else daily_cutoff.replace("-", ""),
-            "pbancEndYmd": today_iso.replace("-", ""),
-        }
-        page_items, diag = call_alio_post(ALIO_LIST_URL, payload)
-        api_diag = diag
-        if not page_items:
-            break
+    page_items, diag = call_alio_post(ALIO_LIST_URL, {"pageNo": 1, "numOfRows": 100, "ongoingYn": "Y"})
+    api_diag = diag
+    if page_items:
         all_items.extend(page_items)
-        if len(page_items) < 100:
-            break
-
-    print(f"오픈 API 조회 건수: {len(all_items)}건 ({api_diag})")
-
-    # 2차: 오픈 API가 0건일 경우 잡알리오 공식 웹에서 직접 수집
-    if not all_items:
-        all_items = scrape_job_alio_web(max_pages=12 if initial_run else 2)
+        for page in range(2, 50 if initial_run else 5):
+            more, _ = call_alio_post(ALIO_LIST_URL, {"pageNo": page, "numOfRows": 100, "ongoingYn": "Y"})
+            if not more:
+                break
+            all_items.extend(more)
+            if len(more) < 100:
+                break
+        session = requests.Session()
+        session.headers.update(ALIO_WEB_HEADERS)
+        print(f"오픈 API 조회 건수: {len(all_items)}건")
+    else:
+        print(f"오픈 API 미응답({api_diag}) -> 잡알리오 공식 웹 수집으로 전환합니다.")
+        all_items, session = scrape_job_alio_web(initial_run, today_iso, daily_cutoff)
 
     checked_count = 0
     uploaded_count = 0
+    stats = {"closed": 0, "region": 0, "career": 0, "dup": 0, "old": 0, "rejected": 0}
 
     for idx, item in enumerate(all_items, start=1):
-        notice_id = str(item.get("recrutPblntSn") or "")
-        title = item.get("recrutPbancTtl") or ""
-        inst = item.get("instNm") or ""
-        reg_date = format_date(item.get("pbancBgngYmd"))
-        end_date = format_date(item.get("pbancEndYmd"))
+        notice_id = str(item.get("recrutPblntSn") or "").strip()
+        title = collapse_ws(item.get("recrutPbancTtl") or "")
+        inst = collapse_ws(item.get("instNm") or "")
+        reg_date = format_date(item.get("pbancBgngYmd")) or ""
+        end_date = format_date(item.get("pbancEndYmd")) or ""
         ongoing_yn = str(item.get("ongoingYn") or "").upper()
 
-        # 1) 마감된 공고 제외
-        if ongoing_yn == "N":
-            continue
-        if end_date and end_date < today_iso:
+        if ongoing_yn == "N" or (end_date and end_date < today_iso):
+            stats["closed"] += 1
             continue
 
-        # 2) 서울 근무 필터
-        rgn_code = str(item.get("workRgnLst") or "")
-        rgn_name = str(item.get("workRgnNmLst") or "")
-        if "R3010" not in rgn_code and "서울" not in rgn_name:
+        rgn_check = f"{item.get('workRgnLst') or ''} {item.get('workRgnNmLst') or ''}".strip()
+        if is_region_obviously_excluded(rgn_check):
+            stats["region"] += 1
             continue
 
-        # 3) 신입 또는 신입+경력 필터
-        rec_code = str(item.get("recrutSe") or "")
-        rec_name = str(item.get("recrutSeNm") or "")
-        if not any(k in rec_code for k in ("R2010", "R2030")) and "신입" not in rec_name and "무관" not in rec_name:
+        rec_check = f"{item.get('recrutSe') or ''} {item.get('recrutSeNm') or ''}".strip()
+        if is_career_only_obviously_excluded(rec_check, title):
+            stats["career"] += 1
             continue
 
-        # 4) 일일 실행일 경우 최근 3일 이내 공고만 확인 (초기 실행 시엔 전체 확인)
         if not initial_run and reg_date and reg_date < daily_cutoff:
+            stats["old"] += 1
             continue
 
-        # 5) 이미 노션에 올라간 공고 중복 제외
-        if not notice_id or is_already_in_notion(notice_id):
+        if not notice_id or notice_id in existing_ids:
+            stats["dup"] += 1
             continue
 
         checked_count += 1
+        existing_ids.add(notice_id)
 
         detail = {}
         if "_web_body" in item:
             detail["files"] = item.get("_web_files", [])
         else:
             try:
-                detail_items, _ = call_alio_post(ALIO_DETAIL_URL, {"recrutPblntSn": notice_id})
-                detail = detail_items[0] if detail_items else {}
+                d_items, _ = call_alio_post(ALIO_DETAIL_URL, {"recrutPblntSn": notice_id})
+                detail = d_items[0] if d_items else {}
             except Exception as e:
                 print(f"상세 조회 실패 ({notice_id}): {e}")
 
         hire_type = item.get("hireTypeNmLst") or detail.get("hireTypeNmLst") or ""
-        src_url = normalize_url(detail.get("srcUrl") or item.get("srcUrl") or "")
-        final_url = src_url if src_url.startswith("http") else f"{JOB_ALIO_WEB}/recruitview.do?idx={notice_id}"
+        raw_src = str(detail.get("srcUrl") or item.get("srcUrl") or "").strip()
+        if raw_src.startswith("/"):
+            raw_src = f"{BASE_DOMAIN}{raw_src}"
+        final_url = raw_src if raw_src.startswith("http") else f"{JOB_ALIO_WEB}/recruitview.do?idx={notice_id}"
 
         texts = [
+            f"[메타정보] {item.get('_meta_summary', '')}",
             item.get("_web_body", ""),
             f"채용직무(NCS): {detail.get('ncsCdNmLst') or item.get('ncsCdNmLst') or ''}",
             f"학력조건: {detail.get('acbgCondNmLst') or item.get('acbgCondNmLst') or ''}",
@@ -627,29 +1303,50 @@ def main():
             f"우대조건: {detail.get('prefCondCn') or item.get('prefCondCn') or ''}",
             f"전형절차: {detail.get('scrnprcdrMthdExpln') or item.get('scrnprcdrMthdExpln') or ''}",
         ]
-        if "_web_body" not in item:
-            texts.append(extract_text_from_url(src_url))
 
+        extracted_att_len = 0
         for f in (detail.get("files") or []):
             if isinstance(f, dict):
                 f_url = f.get("atchFileUrl") or f.get("fileUrl") or f.get("url") or ""
                 f_name = f.get("atchFileNm") or f.get("fileNm") or f.get("name") or ""
                 f_type = f.get("atchType") or ""
                 if f_type in ("", "A", "C", "Z") and f_url:
-                    extracted = extract_text_from_file(f_url, f_name)
+                    extracted = extract_text_from_file(session, f_url, f_name, final_url)
                     if extracted:
-                        texts.append(f"[첨부파일: {f_name}]\n{extracted}")
+                        extracted_att_len += len(extracted.strip())
+                        texts.append(f"[첨부파일: {f_name}]\n{extracted[:12000]}")
 
         combined_text = "\n\n".join(t for t in texts if t and t.strip())
-        ai_result = analyze_with_gemini(title, inst, hire_type, combined_text)
+        ai_result = analyze_with_gemini(title, inst, hire_type, combined_text, extracted_att_len >= 100)
+
+        # 누락된 기관명/등록일/마감일을 AI 추출값으로 2차 보완
+        if not inst and is_valid_inst(ai_result.get("inst_name", "")):
+            inst = collapse_ws(ai_result["inst_name"])
+        if not reg_date and ai_result.get("reg_date"):
+            reg_date = format_date(ai_result["reg_date"]) or ""
+        if not end_date and ai_result.get("end_date"):
+            end_date = format_date(ai_result["end_date"]) or ""
+
+        # AI 보완 마감일이 이미 지났으면 제외
+        if end_date and end_date < today_iso:
+            stats["closed"] += 1
+            print(f"[{idx}/{len(all_items)}] 마감 제외 | {inst} | {title} | 마감: {end_date}")
+            continue
+
         judgment = ai_result.get("judgment") or "부분적합"
-        print(f"[{idx}/{len(all_items)}] [{inst}] {title} -> 판정: {judgment}")
+        print(f"[{idx}/{len(all_items)}] [{inst or '기관미확인'}] {title} | 마감: {end_date or '미확인'} | 판정: {judgment}")
 
         if judgment in ("적합", "부분적합"):
-            upload_to_notion(item, detail, ai_result, final_url)
+            upload_to_notion(item, detail, ai_result, final_url, inst, reg_date, end_date)
             uploaded_count += 1
+        else:
+            stats["rejected"] += 1
 
-    print(f"서울+신입+미마감 검토 대상: {checked_count}건 / 최종 업로드: {uploaded_count}건")
+    print(
+        f"완료 요약 -> AI 검토: {checked_count}건 / 노션 업로드: {uploaded_count}건 | "
+        f"제외(마감:{stats['closed']}, 타지역:{stats['region']}, 경력전용:{stats['career']}, "
+        f"이전등록:{stats['old']}, 중복:{stats['dup']}, 부적합:{stats['rejected']})"
+    )
     if uploaded_count == 0:
         upload_notice_alert_to_notion(checked_count, len(all_items), api_diag)
 
