@@ -3,6 +3,7 @@ import io
 import re
 import time
 import json
+import socket
 import zipfile
 import subprocess
 import tempfile
@@ -36,33 +37,37 @@ GEMINI_MODELS = [
     "gemini-2.5-flash-lite",
 ]
 
-# 2차 AI(Gemini) 정밀 판별 조건 (행정·사무·경영·조사·통계·데이터 직렬 포함)
+# 2차 AI(Gemini) 정밀 판별 조건 (추가 직종 기준 반영)
 MY_CRITERIA = """
 공고의 상세 내용과 첨부파일을 읽고 아래 기준에 따라 '적합', '부분적합', '부적합' 중 하나로 판정하라.
 
 [공통 절대 제외 조건 - 아래에 해당하면 무조건 '부적합']
 1. 근무지에 '서울'(또는 전국/수도권/지역무관)이 전혀 없고 지방 근무만 명시된 공고
 2. 신입 지원이 불가능하고 경력직만 뽑는 공고
-3. 아래 허용 직렬이 단 하나도 없고, 순수 이공계/의료/현장 특수직만 채용하는 공고
-   - 제외 특수직: 보건직, 간호직, 의료직, 약무직, 토목·건축·전기·기계·화공·환경 등 엔지니어링 기술직, 전문 소프트웨어 개발/보안 전산직, 석·박사 학위 필수 전문연구직, 시설관리·미화·경비·운전·조리 등 기능직
+3. 아래 허용 직렬이 단 하나도 없고, 제외 직종만 채용하는 공고
+   - 제외 직종: 기술직(토목·건축·전기·기계·화공·환경 등 엔지니어링), 시설직·시설관리·건물관리, 기능직(미화·경비·운전·조리 등), 교수직·교원직, 의사직·간호직·약무직·보건직·위생직, 별정직, 정보처리기사/보안/SW·백엔드 개발이 필수인 순수 개발 전산직, 석·박사 학위 필수 전문연구직, 변호사·회계사 등 전문자격증 필수 전문직
 4. 전체 모집 인원이 장애인, 보훈/국가유공자, 저소득층, 자립준비청년 등 '사회형평성(제한경쟁) 채용'으로만 구성된 공고
 5. 전체 모집 인원이 '고졸(고교졸업자)' 제한 채용으로만 구성된 공고
 
 [1순위: '적합' 판정 기준]
 - 위의 제외 조건에 해당하지 않으면서, 일반 대졸(또는 학력무관) 신입이 지원 가능한 아래 직렬이 하나라도 포함된 일반모집 공고:
-  ① 행정·사무 계열: 일반행정, 사무직, 사무행정, 경영지원, 경영직, 기획/관리, 인사·총무·재무·회계, 사업관리·사업운영, 교육·홍보 등 문과/상경계 공통 직렬
-  ② 통계·조사·데이터 계열: 조사직, 통계직, 데이터분석·데이터기획 (단, 전산개발자 자격증이나 공학 전공이 필수인 개발 직군은 제외)
+  ① 일반·행정·경영·사무·관리 계열: 일반직, 행정직, 일반행정, 경영직, 경영지원, 사무직, 사무행정, 관리직(시설관리 제외), 기획/관리, 인사·총무·재무·회계, 사업관리·사업운영, 교육·홍보 등 문과/상경계 공통 직렬
+  ② 통계·조사·데이터·AI기획 계열: 조사직, 통계직, 데이터분석·데이터기획, 디지털 전환(DX)·AI 서비스 운영/기획 ('기타' 직종으로 분류된 조사·통계·데이터 통합공고 포함. 단, 개발자 자격증이나 공학 전공 필수 개발 직군은 제외)
 - 기술직·보건직·고졸전형 등이 함께 올라온 통합 공고라도, 위 ① 또는 ②에 해당하는 일반모집 분야가 포함되어 있으면 '적합'으로 판정.
 
 [2순위: '부분적합' 판정 기준]
-- 서울 근무 + 신입 지원 가능 + 일반모집 + 위 ①·② 직렬 포함 조건은 충족했으나,
-  세부 조건이 다소 특수한 경우 (예: 상경계/통계학 등 특정 전공 학점·학위가 필수 요건으로 걸려 있거나, 단기 계약직/위촉직/체험형 인턴 등 고용 형태가 정규직과 다른 경우, 또는 공고 본문 일부 확인이 필요한 경우).
-- 중요: 공고 본문에 "붙임 참조", "공고문 참조"라고만 적혀 있고 첨부파일 본문이 비어 있어 세부 직렬/자격을 확신할 수 없는 공개채용·일반직 공고는 절대로 '부적합'으로 버리지 말고 '부분적합'으로 판정할 것.
+- 서울 근무 + 신입 지원 가능 + 일반모집 조건은 충족했으나, 아래 중 하나에 해당하는 경우:
+  ① 고용형태가 정규직이 아닌 '계약직'(단기 계약직·위촉직·체험형 인턴 등)이거나, 특정 전공 학점·학위가 필수 요건으로 걸린 경우
+  ② '공무직'·'운영직' 중 사무·사업지원·자료관리·안내/운영지원 직무 (미화·경비·시설·운전·조리 등 단순 기능직은 제외)
+  ③ '연구직' 중 석·박사 필수가 아닌 학사급(또는 학력무관) 위촉연구원·조사원·연구보조원 (통계·조사·정책 분석 분야)
+  ④ '전산직'·'전문직' 중 개발·면허·전문자격증 필수가 아닌 데이터 분석·AI 활용·통계·기획 직무
+  ⑤ '상담직' 중 단순 외주 콜센터/도급이 아닌 공공기관 직접 채용 대민 민원·고객상담·안내 직무 (reason 맨 앞에 '[상담/민원] ' 표기)
+  ⑥ 공고 본문에 "붙임 참조", "공고문 참조"라고만 적혀 있고 첨부파일 본문이 비어 있어 세부 직렬/자격을 확신할 수 없는 공개채용·일반직·행정·사무 공고 (절대로 '부적합'으로 버리지 말 것)
 
 [표기 및 우대사항 규칙]
 - 청년인턴(체험형/채용형) 공고인 경우 reason 맨 앞에 반드시 '[청년인턴] '을 붙일 것.
-- '부분적합'인 경우 어떤 세부 조건 때문에 1순위가 아닌지 reason에 명확히 적을 것.
-- 우대사항에 '사회조사분석사 2급' 또는 'ADsP' 자격증이나 통계·데이터 분석 역량 우대 내용이 있으면 summary에 강조할 것.
+- '부분적합'인 경우 어떤 세부 조건/직종 기준 때문에 1순위가 아닌지 reason에 명확히 적을 것.
+- 우대사항에 '사회조사분석사 2급', 'ADsP', 통계·데이터 분석(R/Python/SPSS), AI·OCR·디지털 활용, 고객응대·행사운영·자료관리 경험 관련 내용이 있으면 summary에 강조할 것.
 """
 
 # ==========================================
@@ -80,6 +85,7 @@ NOTION_HEADERS = {
 ALIO_WEB_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Referer": f"{JOB_ALIO_WEB}/recruit.do",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8",
 }
 
@@ -102,6 +108,50 @@ SEOUL_ALLOWED_KEYWORDS = (
     "서울", "전국", "전지역", "수도권", "지역무관", "제한없음",
     "본사", "본원", "미정", "기타", "R3010",
 )
+
+
+def check_dns(host: str) -> str:
+    try:
+        ip = socket.gethostbyname(host)
+        return f"DNS정상({ip})"
+    except Exception as e:
+        return f"DNS실패({type(e).__name__})"
+
+
+def request_with_retry(
+    session: requests.Session,
+    method: str,
+    url: str,
+    headers: dict | None = None,
+    data: dict | None = None,
+    params: dict | None = None,
+    json_body: dict | None = None,
+    timeout: tuple[int, int] = (25, 40),
+    retries: int = 3,
+    label: str = "",
+) -> requests.Response:
+    """ConnectTimeout/ReadTimeout/ConnectionError 발생 시 대기 후 재시도"""
+    last_exc = None
+    waits = [5, 12, 20]
+    for attempt in range(retries):
+        try:
+            req_headers = dict(headers) if headers else None
+            if attempt > 0:
+                req_headers = {**(req_headers or {}), "Connection": "close"}
+            if method.upper() == "POST":
+                return session.post(url, headers=req_headers, data=data, params=params, json=json_body, timeout=timeout)
+            return session.get(url, headers=req_headers, params=params, timeout=timeout)
+        except (
+            requests.exceptions.ConnectTimeout,
+            requests.exceptions.ReadTimeout,
+            requests.exceptions.ConnectionError,
+        ) as e:
+            last_exc = e
+            if attempt < retries - 1:
+                wait_sec = waits[min(attempt, len(waits) - 1)]
+                print(f"[{label or url}] 연결 지연({type(e).__name__}) -> {wait_sec}초 대기 후 재시도 ({attempt + 2}/{retries})")
+                time.sleep(wait_sec)
+    raise last_exc
 
 
 def fix_encoding(resp: requests.Response) -> str:
@@ -286,7 +336,7 @@ def preload_existing_ids() -> set[str]:
 
 
 # ==========================================
-# 4. 잡알리오 오픈 API (빠른 실패 후 웹 수집 전환)
+# 4. 잡알리오 오픈 API (연결 불가 시 빠른 웹 전환)
 # ==========================================
 def xml_to_dict_list(xml_text: str) -> list:
     items = []
@@ -325,22 +375,43 @@ def find_item_list(obj) -> list:
 
 def call_alio_post(url: str, base_payload: dict) -> tuple[list, str]:
     payload = {**base_payload, "serviceKey": DECODED_ALIO_KEY, "type": "json", "resultType": "json"}
-    headers = {"Accept": "application/json, application/xml, text/xml, */*", "User-Agent": "Mozilla/5.0"}
-    try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=8)
-        text = resp.text.strip()
-        if resp.status_code != 200:
-            return [], f"HTTP {resp.status_code}"
-        if text.startswith("<"):
-            xml_items = xml_to_dict_list(text)
-            return (xml_items, "OK(XML)") if xml_items else ([], "XML 빈 응답")
-        data = resp.json()
-        if str(data.get("resultCode")) == "5" or "TIMEOUT" in str(data.get("resultMsgEng", "")):
-            return [], "API 서버 타임아웃(웹 수집 전환)"
-        items = find_item_list(data)
-        return (items, "OK(JSON)") if items else ([], f"빈 결과({data.get('resultMsg', '')})")
-    except Exception as e:
-        return [], f"API 예외({type(e).__name__})"
+    headers = {
+        "Accept": "application/json, application/xml, text/xml, */*",
+        "User-Agent": "Mozilla/5.0",
+        "serviceKey": DECODED_ALIO_KEY,
+    }
+    last_log = ""
+    attempts = [
+        ("json", {"json": payload}),
+        ("form", {"data": payload}),
+        ("params", {"params": payload}),
+    ]
+    for mode, kwargs in attempts:
+        try:
+            resp = requests.post(url, headers=headers, timeout=(15, 25), **kwargs)
+            text = resp.text.strip()
+            if resp.status_code != 200:
+                last_log = f"[{mode}] HTTP {resp.status_code}"
+                continue
+            if text.startswith("<"):
+                xml_items = xml_to_dict_list(text)
+                if xml_items:
+                    return xml_items, "OK(XML)"
+                last_log = f"[{mode}] XML 빈 응답"
+                continue
+            data = resp.json()
+            if str(data.get("resultCode")) == "5" or "TIMEOUT" in str(data.get("resultMsgEng", "")):
+                return [], "API 서버 타임아웃(웹 수집 전환)"
+            items = find_item_list(data)
+            if items:
+                return items, "OK(JSON)"
+            last_log = f"[{mode}] 빈 결과({data.get('resultMsg', '')})"
+        except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError) as e:
+            # TCP 연결 자체가 안 되면 나머지 전송 방식도 모두 막히므로 즉시 웹 전환
+            return [], f"API 예외({type(e).__name__}, {check_dns('opendata.alio.go.kr')})"
+        except Exception as e:
+            last_log = f"[{mode}] 예외({type(e).__name__})"
+    return [], last_log
 
 
 # ==========================================
@@ -348,11 +419,10 @@ def call_alio_post(url: str, base_payload: dict) -> tuple[list, str]:
 # ==========================================
 def extract_notice_id(href: str, onclick: str) -> str:
     combined = f"{href or ''} {onclick or ''}"
-    # 핵심 수정: ?idx=123456 과 ?pageNo=1&idx=123456 모두 매칭
-    m = re.search(r"recruitview\.do\?(?:[^\"'\s]*&)?idx=(\d{4,9})", combined, re.I)
+    m = re.search(r"recruitview\.do\?(?:[^\"'\s]*&)?idx=(\d{4,10})", combined, re.I)
     if m:
         return m.group(1)
-    m = re.search(r"(?:fnDetail|fn_detail|goView|goDetail|fn_view|fnView|viewDetail)\s*\(\s*['\"]?(\d{4,9})", combined, re.I)
+    m = re.search(r"(?:fnDetail|fn_detail|goView|goDetail|fn_view|fnView|viewDetail)\s*\(\s*['\"]?(\d{4,10})", combined, re.I)
     if m:
         return m.group(1)
     return ""
@@ -462,7 +532,6 @@ def parse_list_page(html: str) -> list[dict]:
         list_state = ""
 
         if tr:
-            # th/td를 함께 읽어 첫 칸이 th여도 열 번호가 밀리지 않도록 방지
             cells = tr.find_all(["th", "td"], recursive=False)
 
             def cell(key: str) -> str:
@@ -539,10 +608,9 @@ def parse_list_page(html: str) -> list[dict]:
             "list_closed": is_closed_state(list_state),
         })
 
-    # DOM 탐색에서 0건일 때 원문 HTML 정규식 백업
     if not rows:
         raw_ids = re.findall(
-            r"(?:recruitview\.do\?(?:[^\"'\s<>]*&)?idx=|fnDetail\s*\(\s*['\"]?|fn_detail\s*\(\s*['\"]?)(\d{4,9})",
+            r"(?:recruitview\.do\?(?:[^\"'\s<>]*&)?idx=|fnDetail\s*\(\s*['\"]?|fn_detail\s*\(\s*['\"]?)(\d{4,10})",
             html,
             re.I,
         )
@@ -844,7 +912,7 @@ def extract_text_from_file(session: requests.Session, file_url: str, filename: s
         return ""
     try:
         headers = {**ALIO_WEB_HEADERS, "Referer": referer_url}
-        resp = session.get(file_url, headers=headers, timeout=25)
+        resp = request_with_retry(session, "GET", file_url, headers=headers, timeout=(15, 30), retries=2, label=filename)
         resp.raise_for_status()
         cd = resp.headers.get("Content-Disposition", "")
         if cd:
@@ -866,7 +934,6 @@ def is_region_obviously_excluded(rgn_text: str) -> bool:
         return False
     if any(k in t for k in SEOUL_ALLOWED_KEYWORDS):
         return False
-    # "부산 외 2", "대전 외" 같은 다지역 공고는 서울 포함 가능성을 고려해 상세 페이지 확인으로 통과
     if re.search(r"(^|\s)외(\s|$|\d)", t):
         return False
     return True
@@ -884,61 +951,136 @@ def is_career_only_obviously_excluded(rec_text: str, title: str) -> bool:
     return True
 
 
-def fetch_page_html(session: requests.Session, mode: str, params: dict) -> requests.Response:
-    if mode == "post":
-        return session.post(f"{JOB_ALIO_WEB}/recruit.do", data=params, timeout=20)
-    return session.get(f"{JOB_ALIO_WEB}/recruit.do", params=params, timeout=20)
-
-
 def scrape_job_alio_web(initial_run: bool, today_iso: str, daily_cutoff: str) -> tuple[list, requests.Session, str]:
     print("잡알리오 공식 웹(job.alio.go.kr) 전체 수집 모드로 전환합니다.")
     session = requests.Session()
     session.headers.update(ALIO_WEB_HEADERS)
+    dns_status = check_dns("job.alio.go.kr")
+    print(f"웹 서버 진단: {dns_status}")
 
+    # 1단계: GET 1회로 쿠키 확보 + 실제 연결 가능 여부 확인 (재시도 포함)
+    warmup_resp = None
+    diag_parts = []
     try:
-        session.get(f"{JOB_ALIO_WEB}/recruit.do", timeout=15)
-    except Exception:
-        pass
+        warmup_resp = request_with_retry(
+            session,
+            "GET",
+            f"{JOB_ALIO_WEB}/recruit.do",
+            params={"ing": "2", "pageNo": "1"},
+            timeout=(25, 40),
+            retries=3,
+            label="웹 초기 GET",
+        )
+    except Exception as e:
+        diag_parts.append(f"GET 초기연결 예외({type(e).__name__})")
 
-    strategies = [
-        ("POST 전체", "post", {"ing": "2"}),
-        ("GET 전체", "get", {"ing": "2"}),
-        ("POST 서울필터", "post", {"ing": "2", "work_rgn_lst": "R3010"}),
-    ]
-    active_mode = "post"
-    active_base = {"ing": "2"}
-    web_diag = ""
+    # 2단계: POST 전체 -> (실패/빈결과 시) 이미 받은 GET 결과 -> POST 서울필터 순으로 확인
+    active_mode = None
+    active_base = None
+    first_page_rows = []
+
+    if warmup_resp is None:
+        print("초기 GET 연결 실패 -> 15초 대기 후 POST로 1회 추가 확인합니다.")
+        time.sleep(15)
+        try:
+            resp = request_with_retry(
+                session,
+                "POST",
+                f"{JOB_ALIO_WEB}/recruit.do",
+                data={"ing": "2", "pageNo": "1"},
+                timeout=(25, 40),
+                retries=2,
+                label="웹 백업 POST",
+            )
+            if resp.status_code == 200:
+                cand = parse_list_page(fix_encoding(resp))
+                if cand:
+                    active_mode, active_base, first_page_rows = "post", {"ing": "2"}, cand
+        except Exception as e:
+            diag_parts.append(f"POST 백업 예외({type(e).__name__})")
+    else:
+        # POST 전체 우선 시도
+        try:
+            resp_post = request_with_retry(
+                session,
+                "POST",
+                f"{JOB_ALIO_WEB}/recruit.do",
+                data={"ing": "2", "pageNo": "1"},
+                timeout=(25, 40),
+                retries=2,
+                label="웹 1페이지 POST",
+            )
+            if resp_post.status_code == 200:
+                cand = parse_list_page(fix_encoding(resp_post))
+                if cand:
+                    active_mode, active_base, first_page_rows = "post", {"ing": "2"}, cand
+                else:
+                    diag_parts.append(f"POST 전체 0건(HTTP {resp_post.status_code})")
+        except Exception as e:
+            diag_parts.append(f"POST 전체 예외({type(e).__name__})")
+
+        # 이미 받은 warmup GET 응답 재사용
+        if not first_page_rows and warmup_resp.status_code == 200:
+            cand = parse_list_page(fix_encoding(warmup_resp))
+            if cand:
+                active_mode, active_base, first_page_rows = "get", {"ing": "2"}, cand
+            else:
+                diag_parts.append(f"GET 전체 0건(HTTP {warmup_resp.status_code})")
+
+        # 최후 백업: 서울필터 POST
+        if not first_page_rows:
+            try:
+                resp_seoul = request_with_retry(
+                    session,
+                    "POST",
+                    f"{JOB_ALIO_WEB}/recruit.do",
+                    data={"ing": "2", "pageNo": "1", "work_rgn_lst": "R3010"},
+                    timeout=(25, 40),
+                    retries=2,
+                    label="웹 서울필터 POST",
+                )
+                if resp_seoul.status_code == 200:
+                    cand = parse_list_page(fix_encoding(resp_seoul))
+                    if cand:
+                        active_mode, active_base, first_page_rows = "post", {"ing": "2", "work_rgn_lst": "R3010"}, cand
+                    else:
+                        diag_parts.append(f"POST 서울필터 0건(HTTP {resp_seoul.status_code})")
+            except Exception as e:
+                diag_parts.append(f"POST 서울필터 예외({type(e).__name__})")
+
+    if not first_page_rows:
+        now_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M KST")
+        web_diag = f"{now_str} | {dns_status} | " + " / ".join(diag_parts)
+        print(f"잡알리오 웹 목록 1페이지 수신 실패: {web_diag}")
+        return [], session, web_diag
+
+    print(f"목록 수집 방식 확정: {active_mode.upper()} {active_base} (1페이지 {len(first_page_rows)}건)")
 
     seen_ids = set()
     collected_list_rows = []
     max_pages = 150
     consecutive_closed_pages = 0
+    web_diag = ""
 
     for page in range(1, max_pages + 1):
         try:
             if page == 1:
-                page_rows = []
-                diag_parts = []
-                for label, method, base_params in strategies:
-                    try:
-                        resp = fetch_page_html(session, method, {**base_params, "pageNo": "1"})
-                        html = fix_encoding(resp)
-                        cand_rows = parse_list_page(html) if resp.status_code == 200 else []
-                        if cand_rows:
-                            active_mode, active_base = method, base_params
-                            page_rows = cand_rows
-                            print(f"목록 수집 방식 확정: {label} (1페이지 {len(cand_rows)}건)")
-                            break
-                        snippet = collapse_ws(BeautifulSoup(html, "html.parser").get_text(" ", strip=True))[:80]
-                        diag_parts.append(f"{label} HTTP {resp.status_code} 길이 {len(html)} ({snippet})")
-                    except Exception as se:
-                        diag_parts.append(f"{label} 예외({type(se).__name__})")
-                if not page_rows:
-                    web_diag = " / ".join(diag_parts)
-                    print(f"잡알리오 웹 목록 1페이지 수신 실패: {web_diag}")
-                    return [], session, web_diag
+                page_rows = first_page_rows
             else:
-                resp = fetch_page_html(session, active_mode, {**active_base, "pageNo": str(page)})
+                req_kwargs = (
+                    {"data": {**active_base, "pageNo": str(page)}}
+                    if active_mode == "post"
+                    else {"params": {**active_base, "pageNo": str(page)}}
+                )
+                resp = request_with_retry(
+                    session,
+                    active_mode.upper(),
+                    f"{JOB_ALIO_WEB}/recruit.do",
+                    timeout=(25, 40),
+                    retries=3,
+                    label=f"목록 {page}페이지",
+                    **req_kwargs,
+                )
                 if resp.status_code != 200:
                     print(f"목록 {page}페이지 HTTP {resp.status_code} - 수집 종료")
                     break
@@ -974,9 +1116,9 @@ def scrape_job_alio_web(initial_run: bool, today_iso: str, daily_cutoff: str) ->
             if not initial_run and page >= 3 and (old_on_page + closed_on_page) == len(new_rows):
                 break
 
-            time.sleep(0.1)
+            time.sleep(0.3)
         except Exception as e:
-            web_diag = f"웹 목록 {page}페이지 오류: {e}"
+            web_diag = f"웹 목록 {page}페이지 오류: {type(e).__name__}"
             print(web_diag)
             break
 
@@ -996,7 +1138,15 @@ def scrape_job_alio_web(initial_run: bool, today_iso: str, daily_cutoff: str) ->
         nid = row["nid"]
         detail_url = f"{JOB_ALIO_WEB}/recruitview.do?idx={nid}"
         try:
-            d_resp = session.get(detail_url, headers={**ALIO_WEB_HEADERS, "Referer": f"{JOB_ALIO_WEB}/recruit.do"}, timeout=20)
+            d_resp = request_with_retry(
+                session,
+                "GET",
+                detail_url,
+                headers={**ALIO_WEB_HEADERS, "Referer": f"{JOB_ALIO_WEB}/recruit.do"},
+                timeout=(20, 35),
+                retries=2,
+                label=f"상세 {nid}",
+            )
             soup = BeautifulSoup(fix_encoding(d_resp), "html.parser")
             meta = extract_detail_meta(soup)
             files = extract_attachment_links(soup, detail_url)
@@ -1034,7 +1184,7 @@ def scrape_job_alio_web(initial_run: bool, today_iso: str, daily_cutoff: str) ->
                 "_web_files": files,
                 "_meta_summary": json.dumps(meta, ensure_ascii=False)[:1500],
             })
-            time.sleep(0.05)
+            time.sleep(0.25)
         except Exception as e:
             print(f"상세 페이지 수집 실패 ({nid}): {e}")
             items.append({
@@ -1097,7 +1247,7 @@ def analyze_with_gemini(title: str, inst: str, hire_type: str, full_text: str, h
 [출력 JSON 스키마]
 {{
   "judgment": "적합" 또는 "부분적합" 또는 "부적합",
-  "reason": "판정 사유 요약 (1~2문장, 청년인턴일 경우 맨 앞에 '[청년인턴] ' 표기)",
+  "reason": "판정 사유 요약 (1~2문장, 청년인턴은 '[청년인턴] ', 대민 상담직은 '[상담/민원] '을 맨 앞에 표기)",
   "summary": "1. 고용형태 및 채용직렬(세부 분야)\\n2. 모집인원 및 근무지\\n3. 지원자격 및 우대사항\\n4. 전형절차 및 주요일정 순서로 깔끔하게 정리한 요약문",
   "inst_name": "본문에서 확인한 정확한 기관명 (모를 경우 빈 문자열)",
   "reg_date": "본문에서 확인한 등록일/접수시작일 YYYY-MM-DD (모를 경우 빈 문자열)",
@@ -1204,7 +1354,7 @@ def upload_notice_alert_to_notion(checked_count: int, raw_total: int, diag_msg: 
 
     if raw_total == 0:
         title = f"⚠️ [{today_label}] 잡알리오 데이터 수신 실패 (점검 필요)"
-        detail_msg = f"잡알리오 서버에서 데이터를 받아오지 못했습니다. (상세: {diag_msg[:400]})"
+        detail_msg = f"잡알리오 서버에서 데이터를 받아오지 못했습니다. (상세: {diag_msg[:500]})"
         emoji = "⚠️"
     else:
         title = f"📭 [{today_label}] 조건에 맞는 신규 공고 없음"
